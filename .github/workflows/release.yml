@@ -165,11 +165,21 @@ jobs:
               fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify(pkg, null, 2) + "\n");
             }
           '
+          publish_if_missing() {
+            local dir="$1"
+            local spec
+            spec=$(node -e 'const p = require(process.argv[1]); console.log(`${p.name}@${p.version}`);' "${dir}/package.json")
+            if npm view "$spec" version >/dev/null 2>&1; then
+              echo "${spec} is already published on npm; skipping."
+            else
+              (cd "$dir" && npm publish --provenance --access public)
+            fi
+          }
           for dir in npm/*; do
             [ -d "$dir" ] || continue
-            (cd "$dir" && npm publish --provenance --access public)
+            publish_if_missing "$dir"
           done
-          npm publish --provenance --access public
+          publish_if_missing "."
 
   build-python:
     name: Build Python Wheel (${{ matrix.target }})
@@ -261,7 +271,7 @@ jobs:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          if curl -sf "https://crates.io/api/v1/crates/mcp-reaper-core/${VERSION}" > /dev/null; then
+          if curl -sf -A "mcp-reaper-release (https://github.com/thanhtrieunguyen/mcp-reaper)" "https://crates.io/api/v1/crates/mcp-reaper-core/${VERSION}" > /dev/null; then
             echo "mcp-reaper-core ${VERSION} is already published on crates.io; skipping."
           else
             cargo publish -p mcp-reaper-core
