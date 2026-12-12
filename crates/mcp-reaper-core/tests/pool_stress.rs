@@ -248,11 +248,13 @@ async fn test_prewarm_from_mcp_config_bounded_concurrency() {
         "mcpServers": {
             "alpha": {
                 "command": python_cmd,
-                "args": ["-u", "-c", "import sys\nfor l in sys.stdin: pass"]
+                "args": ["-u", "-c", "import sys\nfor l in sys.stdin: pass"],
+                "env": { "MCP_SERVER": "alpha" }
             },
             "beta": {
                 "command": python_cmd,
-                "args": ["-u", "-c", "import sys\nfor l in sys.stdin: pass"]
+                "args": ["-u", "-c", "import sys\nfor l in sys.stdin: pass"],
+                "env": { "MCP_SERVER": "beta" }
             },
             "disabled-one": {
                 "command": python_cmd,
