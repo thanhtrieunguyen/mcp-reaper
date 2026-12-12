@@ -1,10 +1,8 @@
 //! Linux process containment backend:
-//! - Dedicated persistent OS spawner thread (`reaper-spawner`) so `PR_SET_PDEATHSIG`
-//!   never misfires on Tokio worker thread teardown.
+//! - Dedicated persistent OS spawner thread (`reaper-spawner`) for deterministic `fork()`/`exec()`.
 //! - `setpgid(0, 0)` places the child in its own process group (`pgid == child_pid`).
-//! - `prctl(PR_SET_PDEATHSIG, SIGKILL)` + `getppid() == 1` race check.
-//! - Death-pipe watchdog guarantees entire grandchild process trees die immediately
-//!   even if the host process is killed with `SIGKILL`.
+//! - Death-pipe watchdog guarantees entire process trees (including `setsid()`-detached
+//!   grandchildren) are swept and killed even if the host process is killed with `SIGKILL`.
 //! - `/proc` descendant sweep catches any child that called `setsid()` to escape `pgid`.
 
 use std::collections::{HashMap, HashSet};
@@ -323,13 +321,10 @@ fn spawn_on_dedicated_thread(spec: &ServerSpec, policy: ShutdownPolicy) -> Resul
             .stderr(Stdio::from(stderr_w));
 
         // SAFETY: The `pre_exec` closure runs in the forked child before `exec` and invokes only
-        // async-signal-safe POSIX/Linux syscalls (`setpgid`, `prctl`, `getppid`, `_exit`).
+        // async-signal-safe POSIX syscalls (`setpgid`, `getppid`, `_exit`).
         unsafe {
             cmd.pre_exec(|| {
                 if libc::setpgid(0, 0) != 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
                     return Err(io::Error::last_os_error());
                 }
                 if libc::getppid() == 1 {
