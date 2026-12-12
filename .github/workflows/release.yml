@@ -130,12 +130,12 @@ jobs:
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
-          npx --yes @napi-rs/cli@2 create-npm-dirs
-          for f in artifacts/*.node; do
-            cp "$f" .
+          npx --yes @napi-rs/cli@2 create-npm-dir
+          npx --yes @napi-rs/cli@2 artifacts -d artifacts
+          for dir in npm/*; do
+            [ -d "$dir" ] || continue
+            (cd "$dir" && npm publish --provenance --access public)
           done
-          npx --yes @napi-rs/cli@2 artifacts -d .
-          npx --yes @napi-rs/cli@2 prepublish -t npm --skip-gh-release
           npm publish --provenance --access public
 
   build-python:
