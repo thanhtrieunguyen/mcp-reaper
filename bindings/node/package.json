@@ -1,6 +1,6 @@
 {
   "name": "@mcp-reaper/core",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Zero-leak cross-platform Stdio MCP process supervisor and connection pool",
   "main": "index.js",
   "types": "index.d.ts",
@@ -34,12 +34,12 @@
     }
   },
   "optionalDependencies": {
-    "@mcp-reaper/core-linux-x64-gnu": "0.1.0",
-    "@mcp-reaper/core-linux-arm64-gnu": "0.1.0",
-    "@mcp-reaper/core-linux-x64-musl": "0.1.0",
-    "@mcp-reaper/core-darwin-x64": "0.1.0",
-    "@mcp-reaper/core-darwin-arm64": "0.1.0",
-    "@mcp-reaper/core-win32-x64-msvc": "0.1.0"
+    "@mcp-reaper/core-linux-x64-gnu": "0.2.0",
+    "@mcp-reaper/core-linux-arm64-gnu": "0.2.0",
+    "@mcp-reaper/core-linux-x64-musl": "0.2.0",
+    "@mcp-reaper/core-darwin-x64": "0.2.0",
+    "@mcp-reaper/core-darwin-arm64": "0.2.0",
+    "@mcp-reaper/core-win32-x64-msvc": "0.2.0"
   },
   "scripts": {
     "test": "node test/smoke.mjs",
