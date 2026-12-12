@@ -81,6 +81,9 @@ jobs:
         working-directory: bindings/node
         shell: bash
         run: |
+          if [ "${{ matrix.target }}" = "x86_64-unknown-linux-musl" ]; then
+            export RUSTFLAGS="-C target-feature=-crt-static"
+          fi
           if [ "${{ matrix.use_cross }}" = "true" ]; then
             cargo zigbuild --release --target ${{ matrix.target }}
           else
@@ -210,6 +213,8 @@ jobs:
           path: dist
           merge-multiple: true
       - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          skip-existing: true
 
   publish-crate:
     name: Publish mcp-reaper-core to crates.io
