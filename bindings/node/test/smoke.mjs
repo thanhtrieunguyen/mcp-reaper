@@ -43,6 +43,16 @@ async function main() {
     shutdownPolicy: { eofGraceMs: 200, termGraceMs: 300 },
   });
 
+  const unstarted = new SupervisedStdioTransport({ command: PYTHON_CMD });
+  let closeCalls = 0;
+  let nestedClose;
+  unstarted.onclose = () => {
+    if (++closeCalls === 1) nestedClose = unstarted.close();
+  };
+  await unstarted.close();
+  await nestedClose;
+  assert.equal(closeCalls, 1);
+
   const received = [];
   let closed = false;
   transport.onmessage = (msg) => received.push(msg);

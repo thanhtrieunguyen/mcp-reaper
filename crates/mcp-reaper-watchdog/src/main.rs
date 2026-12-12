@@ -67,17 +67,15 @@ fn main() {
     // reparented as soon as their parent exits.
     let descendants = collect_descendants(pgid);
     // Escalate: SIGTERM to the entire process group and detached descendants.
-    // SAFETY: `pgid > 0` was validated above; `-pgid` targets that process group only.
-    let _ = unsafe { libc::kill(-pgid, libc::SIGTERM) };
+    let mut group_present = signal_group(pgid, libc::SIGTERM);
     signal_descendants(&descendants, libc::SIGTERM);
 
     if grace_ms > 0 {
         let deadline = Instant::now() + Duration::from_millis(grace_ms);
         while Instant::now() < deadline {
-            // SAFETY: signal 0 checks process group existence without sending a signal.
-            let probe = unsafe { libc::kill(-pgid, 0) };
-            if probe != 0
-                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            // Once the original group disappears, only track captured descendants.
+            group_present = group_present && signal_group(pgid, 0);
+            if !group_present
                 && !descendants.iter().any(|&(pid, start)| {
                     process_info(pid).is_some_and(|(_, actual)| actual == start)
                 })
@@ -88,10 +86,18 @@ fn main() {
         }
     }
 
-    // SAFETY: `pgid > 0` was validated above; `-pgid` sends non-catchable SIGKILL to the group.
-    let _ = unsafe { libc::kill(-pgid, libc::SIGKILL) };
+    if group_present {
+        signal_group(pgid, libc::SIGKILL);
+    }
     signal_descendants(&descendants, libc::SIGKILL);
     std::process::exit(0);
+}
+
+#[cfg(unix)]
+fn signal_group(pgid: libc::pid_t, signal: libc::c_int) -> bool {
+    // SAFETY: The positive PGID was validated on startup. A zero signal only probes existence.
+    let result = unsafe { libc::kill(-pgid, signal) };
+    result == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
 }
 
 #[cfg(unix)]
@@ -141,8 +147,16 @@ fn all_pids() -> Vec<libc::pid_t> {
 
 #[cfg(target_os = "linux")]
 fn process_info(pid: libc::pid_t) -> Option<(libc::pid_t, (u64, u64))> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let mut fields = stat[stat.rfind(')')? + 1..].split_whitespace();
+    let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+    parse_proc_stat(&stat)
+}
+
+#[cfg(target_os = "linux")]
+fn parse_proc_stat(stat: &[u8]) -> Option<(libc::pid_t, (u64, u64))> {
+    let end = stat.iter().rposition(|&byte| byte == b')')?;
+    let mut fields = std::str::from_utf8(&stat[end + 1..])
+        .ok()?
+        .split_whitespace();
     fields.next()?;
     let parent = fields.next()?.parse().ok()?;
     let start = fields.nth(17)?.parse().ok()?;
@@ -200,4 +214,17 @@ fn process_info(pid: libc::pid_t) -> Option<(libc::pid_t, (u64, u64))> {
 #[cfg(not(unix))]
 fn main() {
     // Watchdog sidecar is only required on Unix platforms; Windows uses Job Objects.
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    #[test]
+    fn proc_stat_only_requires_utf8_after_process_name() {
+        let mut stat = b"123 (name)\xc3) S 42".to_vec();
+        for _ in 0..17 {
+            stat.extend_from_slice(b" 0");
+        }
+        stat.extend_from_slice(b" 987");
+        assert_eq!(super::parse_proc_stat(&stat), Some((42, (987, 0))));
+    }
 }

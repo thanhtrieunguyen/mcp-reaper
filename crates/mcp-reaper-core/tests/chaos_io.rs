@@ -133,3 +133,31 @@ sys.stdout.flush()
     );
     let _ = proc2.shutdown().await;
 }
+
+#[tokio::test]
+async fn shutdown_cancels_a_pending_stdin_write() {
+    let spec = ServerSpec::new(PYTHON_CMD).with_args(["-u", "-c", "import time; time.sleep(60)"]);
+    let proc = ManagedProcess::spawn(
+        &spec,
+        ShutdownPolicy {
+            eof_grace: Duration::from_millis(50),
+            term_grace: Duration::from_millis(50),
+        },
+    )
+    .await
+    .expect("spawn");
+    let line = " ".repeat(2 * 1024 * 1024);
+    let mut write = std::pin::pin!(proc.send_raw_line(&line));
+    tokio::select! {
+        biased;
+        _ = &mut write => panic!("write should wait on the pipe"),
+        _ = std::future::ready(()) => {}
+    }
+    let (send, _) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(&mut write, proc.shutdown())
+    })
+    .await
+    .expect("shutdown must complete even if stdin is backlogged");
+    assert!(matches!(send, Err(ReaperError::ProcessExited { .. })));
+    assert!(!proc.is_alive());
+}

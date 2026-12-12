@@ -280,6 +280,7 @@ impl ProcessPool {
                     return Ok(ProcessLease {
                         process: Some(idle.process),
                         tainted: false,
+                        discard: false,
                         _key_permit: key_permit,
                         _global_permit: global_permit,
                         key_slot: Some(idle.key_slot),
@@ -288,9 +289,7 @@ impl ProcessPool {
                         pool: Arc::clone(&self.inner),
                     });
                 }
-                let _ = idle.process.shutdown().await;
-                drop(idle.key_slot);
-                drop(idle.global_slot);
+                self.evict_for_acquire(idle, acquire_deadline).await?;
                 continue;
             }
             if let Ok(slot) = Arc::clone(&entry.process_slots).try_acquire_owned() {
@@ -313,9 +312,7 @@ impl ProcessPool {
             }
             if let Some(idle) = pop_any_idle(&self.inner) {
                 self.inner.idle_instances.fetch_sub(1, Ordering::AcqRel);
-                let _ = idle.process.shutdown().await;
-                drop(idle.key_slot);
-                drop(idle.global_slot);
+                self.evict_for_acquire(idle, acquire_deadline).await?;
                 continue;
             }
             tokio::select! {
@@ -346,6 +343,7 @@ impl ProcessPool {
                 Ok(ProcessLease {
                     process: Some(proc),
                     tainted: false,
+                    discard: false,
                     _key_permit: key_permit,
                     _global_permit: global_permit,
                     key_slot: Some(key_slot),
@@ -362,6 +360,28 @@ impl ProcessPool {
                 Err(err)
             }
         }
+    }
+
+    async fn evict_for_acquire(
+        &self,
+        idle: IdleInstance,
+        deadline: tokio::time::Instant,
+    ) -> Result<()> {
+        // Cleanup must outlive an acquiring caller that times out or is cancelled.
+        let cleanup = tokio::spawn(async move {
+            let _ = idle.process.shutdown().await;
+            drop(idle);
+        });
+        tokio::time::timeout_at(deadline, cleanup)
+            .await
+            .map_err(|_| ReaperError::AcquireTimeout(self.inner.config.acquire_timeout))?
+            .map_err(|_| ReaperError::InternalChannelClosed("idle eviction task"))?;
+        if tokio::time::Instant::now() >= deadline {
+            return Err(ReaperError::AcquireTimeout(
+                self.inner.config.acquire_timeout,
+            ));
+        }
+        Ok(())
     }
 
     /// Shuts down all idle processes across every key and prevents new acquisitions.
@@ -502,6 +522,7 @@ impl ProcessPool {
 pub struct ProcessLease {
     process: Option<ManagedProcess>,
     tainted: bool,
+    discard: bool,
     _key_permit: OwnedSemaphorePermit,
     _global_permit: OwnedSemaphorePermit,
     key_slot: Option<OwnedSemaphorePermit>,
@@ -562,19 +583,9 @@ impl Drop for ProcessLease {
             if let Ok(mut cb) = self.entry.circuit_breaker.lock() {
                 let _ = cb.record_failure(Instant::now());
             }
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn(async move {
-                    let _ = proc.shutdown().await;
-                    drop((key_slot, global_slot));
-                });
-            } else {
-                drop(proc);
-                drop((key_slot, global_slot));
-            }
-            return;
         }
 
-        if closed || proc.mark_ready().is_err() {
+        if !alive || self.tainted || self.discard || closed || proc.mark_ready().is_err() {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn(async move {
                     let _ = proc.shutdown().await;
@@ -674,9 +685,19 @@ impl SharedProcessLease {
         let mut guard = self.lease.write().await;
         if let Some(mut lease) = guard.take() {
             if self.cancelled_io.load(Ordering::Acquire) {
-                lease.taint();
+                lease.discard = true;
             }
             drop(lease);
+        }
+    }
+}
+
+impl Drop for SharedProcessLease {
+    fn drop(&mut self) {
+        if *self.cancelled_io.get_mut() {
+            if let Some(lease) = self.lease.get_mut().as_mut() {
+                lease.discard = true;
+            }
         }
     }
 }

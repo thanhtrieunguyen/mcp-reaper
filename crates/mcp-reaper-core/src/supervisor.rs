@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncWrite, AsyncWriteExt};
-use tokio::sync::{Mutex as AsyncMutex, OnceCell, mpsc};
+use tokio::sync::{Mutex as AsyncMutex, OnceCell, mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::config::{BackoffPolicy, ServerSpec, ShutdownPolicy};
@@ -28,6 +28,7 @@ pub struct ManagedProcess {
     dropped_noise_lines: Arc<AtomicU64>,
     stdout_task: Mutex<Option<JoinHandle<()>>>,
     stderr_task: Mutex<Option<JoinHandle<()>>>,
+    shutdown_started: watch::Sender<bool>,
     shutdown_result: OnceCell<ExitReport>,
 }
 
@@ -94,6 +95,7 @@ impl ManagedProcess {
             dropped_noise_lines,
             stdout_task: Mutex::new(Some(stdout_task)),
             stderr_task: Mutex::new(Some(stderr_task)),
+            shutdown_started: watch::channel(false).0,
             shutdown_result: OnceCell::new(),
         })
     }
@@ -152,14 +154,24 @@ impl ManagedProcess {
     }
 
     async fn send_raw_bytes(&self, bytes: &[u8]) -> Result<()> {
-        let mut guard = self.stdin.lock().await;
-        let Some(writer) = guard.as_mut() else {
-            let exit_code = self.handle.try_wait().ok().flatten().and_then(|s| s.code);
-            return Err(ReaperError::ProcessExited { exit_code });
-        };
-        writer.write_all(bytes).await?;
-        writer.flush().await?;
-        Ok(())
+        let mut shutdown = self.shutdown_started.subscribe();
+        tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|started| *started) => {
+                let exit_code = self.handle.try_wait().ok().flatten().and_then(|s| s.code);
+                Err(ReaperError::ProcessExited { exit_code })
+            }
+            result = async {
+                let mut guard = self.stdin.lock().await;
+                let Some(writer) = guard.as_mut() else {
+                    let exit_code = self.handle.try_wait().ok().flatten().and_then(|s| s.code);
+                    return Err(ReaperError::ProcessExited { exit_code });
+                };
+                writer.write_all(bytes).await?;
+                writer.flush().await?;
+                Ok(())
+            } => result,
+        }
     }
 
     /// Receives the next validated JSON-RPC 2.0 frame from `stdout`.
@@ -204,6 +216,7 @@ impl ManagedProcess {
             .shutdown_result
             .get_or_init(|| async {
                 let _ = self.fsm.transition(ProcessState::Draining);
+                self.shutdown_started.send_replace(true);
                 let stdin_writer = {
                     let mut guard = self.stdin.lock().await;
                     guard.take()

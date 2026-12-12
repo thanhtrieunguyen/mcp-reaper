@@ -157,13 +157,13 @@ class SupervisedStdioTransport {
   async close() {
     if (this._closePromise) return this._closePromise;
     this._closed = true;
-    this._closePromise = (async () => {
+    this._closePromise = Promise.resolve().then(async () => {
       if (this._startPromise) {
         try { await this._startPromise; } catch { /* spawn failure is reported by start */ }
       }
       if (this._proc) await this._proc.shutdown();
       if (typeof this.onclose === "function") this.onclose();
-    })();
+    });
     return this._closePromise;
   }
 }
