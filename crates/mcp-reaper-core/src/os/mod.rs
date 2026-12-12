@@ -77,6 +77,10 @@ pub trait OsProcessHandle: Send + Sync {
     /// Sends a soft termination signal (`SIGTERM` on Unix) to the entire process tree.
     fn signal_term_tree(&self) -> Result<()>;
 
+    /// Captures reachable descendants before `stdin` closes so `setsid()` children
+    /// reparented to PID 1 on graceful exit are still reaped.
+    fn snapshot_descendants(&self) {}
+
     /// Sends a hard non-catchable kill (`SIGKILL` / `TerminateJobObject`) to the entire
     /// process tree, sweeps any straggler descendants, and reaps the child synchronously.
     fn force_kill_and_reap(&self) -> ExitStatusInfo;
@@ -126,6 +130,8 @@ pub async fn teardown_tree(
     stdin_to_drop: Option<Box<dyn AsyncWrite + Send + Unpin>>,
     policy: ShutdownPolicy,
 ) -> ExitReport {
+    handle.snapshot_descendants();
+
     if let Ok(Some(status)) = handle.try_wait() {
         drop(stdin_to_drop);
         // Sweep any backgrounded grandchildren that outlived the primary child.

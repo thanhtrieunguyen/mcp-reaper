@@ -109,6 +109,7 @@ impl OsProcessBackend for MacOsBackend {
                     reaped: None,
                     death_w: death_w_opt,
                     watchdog_pid,
+                    captured_descendants: Vec::new(),
                 }),
             };
 
@@ -128,6 +129,7 @@ struct MacOsHandleState {
     reaped: Option<ExitStatusInfo>,
     death_w: Option<OwnedFd>,
     watchdog_pid: Option<libc::pid_t>,
+    captured_descendants: Vec<(libc::pid_t, u64)>,
 }
 
 /// Active macOS process handle with `Drop` emergency tree-kill safety net.
@@ -140,7 +142,7 @@ pub struct MacOsProcessHandle {
 impl MacOsProcessHandle {
     fn disarm_and_reap_watchdog(state: &mut MacOsHandleState) {
         if let Some(death_w) = state.death_w.take() {
-            let disarm = [b'D'];
+            let disarm = *b"D";
             // SAFETY: `death_w` is an owned write-end pipe FD; writing 1 byte disarms watchdog.
             let _ = unsafe {
                 libc::write(
@@ -218,6 +220,13 @@ impl OsProcessHandle for MacOsProcessHandle {
         Ok(())
     }
 
+    fn snapshot_descendants(&self) {
+        let collected = collect_libproc_descendants(self.pid);
+        if let Ok(mut guard) = self.state.lock() {
+            guard.captured_descendants = collected;
+        }
+    }
+
     fn force_kill_and_reap(&self) -> ExitStatusInfo {
         // SAFETY: `self.pgid > 0` is the child's dedicated process group.
         let _ = unsafe { libc::kill(-self.pgid, libc::SIGKILL) };
@@ -256,6 +265,12 @@ impl OsProcessHandle for MacOsProcessHandle {
 
         // SAFETY: Final kill sweep on the process group before disarming watchdog.
         let _ = unsafe { libc::kill(-self.pgid, libc::SIGKILL) };
+        for (pid, expected_start) in guard.captured_descendants.drain(..) {
+            if pid > 1 && proc_start_tvsec(pid) == Some(expected_start) {
+                // SAFETY: `pid` was a descendant of `self.pid` with matching `pbi_start_tvsec`.
+                let _ = unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+        }
         Self::disarm_and_reap_watchdog(&mut guard);
         status
     }
@@ -505,13 +520,34 @@ fn decode_wait_status(raw: libc::c_int) -> ExitStatusInfo {
     }
 }
 
-/// Sweeps any macOS descendant processes of `root_pid` using `libproc`,
+fn proc_start_tvsec(pid: libc::pid_t) -> Option<u64> {
+    // SAFETY: `proc_bsdinfo` is a POD struct zero-initialized before `proc_pidinfo`.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let info_size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: `info` points to a valid `proc_bsdinfo` struct of `info_size` bytes.
+    let rc = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&mut info as *mut libc::proc_bsdinfo).cast::<libc::c_void>(),
+            info_size,
+        )
+    };
+    if rc == info_size {
+        Some(info.pbi_start_tvsec)
+    } else {
+        None
+    }
+}
+
+/// Collects macOS descendant `(pid, pbi_start_tvsec)` pairs of `root_pid` using `libproc`,
 /// retrying `proc_listallpids` if the PID table grows and guarding against PID reuse via `pbi_start_tvsec`.
-fn sweep_libproc_descendants(root_pid: libc::pid_t, signal: libc::c_int) {
+fn collect_libproc_descendants(root_pid: libc::pid_t) -> Vec<(libc::pid_t, u64)> {
     // SAFETY: `proc_listallpids(null, 0)` returns the required buffer size in bytes.
     let estimated_bytes = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
     if estimated_bytes <= 0 {
-        return;
+        return Vec::new();
     }
     let mut count = ((estimated_bytes as usize) / std::mem::size_of::<libc::pid_t>()) + 64;
     let mut pids = Vec::new();
@@ -524,7 +560,7 @@ fn sweep_libproc_descendants(root_pid: libc::pid_t, signal: libc::c_int) {
         let filled_bytes =
             unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast::<libc::c_void>(), buf_size) };
         if filled_bytes <= 0 {
-            return;
+            return Vec::new();
         }
         filled_count = (filled_bytes as usize) / std::mem::size_of::<libc::pid_t>();
         if filled_count < pids.len() {
@@ -573,14 +609,18 @@ fn sweep_libproc_descendants(root_pid: libc::pid_t, signal: libc::c_int) {
                     continue;
                 }
                 if visited.insert(kid) {
-                    descendants.push(kid);
+                    descendants.push((kid, kid_start));
                     queue.push((kid, kid_start));
                 }
             }
         }
     }
 
-    for pid in descendants {
+    descendants
+}
+
+fn sweep_libproc_descendants(root_pid: libc::pid_t, signal: libc::c_int) {
+    for (pid, _) in collect_libproc_descendants(root_pid) {
         if pid > 1 {
             // SAFETY: `pid` was confirmed to be a descendant of `root_pid` via `libproc`.
             let _ = unsafe { libc::kill(pid, signal) };

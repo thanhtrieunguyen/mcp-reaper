@@ -122,6 +122,7 @@ impl OsProcessBackend for LinuxBackend {
                     reaped: None,
                     death_w: raw.death_w,
                     watchdog_pid: raw.watchdog_pid,
+                    captured_descendants: Vec::new(),
                 }),
             };
 
@@ -141,6 +142,7 @@ struct LinuxHandleState {
     reaped: Option<ExitStatusInfo>,
     death_w: Option<OwnedFd>,
     watchdog_pid: Option<libc::pid_t>,
+    captured_descendants: Vec<(libc::pid_t, u64)>,
 }
 
 /// Active Linux process handle with `Drop` emergency tree-kill safety net.
@@ -154,7 +156,7 @@ pub struct LinuxProcessHandle {
 impl LinuxProcessHandle {
     fn disarm_and_reap_watchdog(state: &mut LinuxHandleState) {
         if let Some(death_w) = state.death_w.take() {
-            let disarm = [b'D'];
+            let disarm = *b"D";
             // SAFETY: `death_w` is a valid owned write-end pipe FD; writing 1 byte is non-blocking
             // on a fresh empty pipe buffer and signals the watchdog to exit without killing.
             let _ = unsafe {
@@ -233,6 +235,13 @@ impl OsProcessHandle for LinuxProcessHandle {
         Ok(())
     }
 
+    fn snapshot_descendants(&self) {
+        let collected = collect_procfs_descendants(self.pid);
+        if let Ok(mut guard) = self.state.lock() {
+            guard.captured_descendants = collected;
+        }
+    }
+
     fn force_kill_and_reap(&self) -> ExitStatusInfo {
         // SAFETY: `self.pgid > 0` is the child's dedicated process group.
         let _ = unsafe { libc::kill(-self.pgid, libc::SIGKILL) };
@@ -272,6 +281,14 @@ impl OsProcessHandle for LinuxProcessHandle {
 
         // SAFETY: Final kill sweep on the process group before disarming watchdog.
         let _ = unsafe { libc::kill(-self.pgid, libc::SIGKILL) };
+        for (pid, expected_start) in guard.captured_descendants.drain(..) {
+            if pid > 1
+                && read_ppid_and_starttime_from_proc(pid).is_some_and(|(_, s)| s == expected_start)
+            {
+                // SAFETY: `pid` was a descendant of `self.pid` with matching `/proc` start time.
+                let _ = unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+        }
         Self::disarm_and_reap_watchdog(&mut guard);
         status
     }
@@ -643,14 +660,12 @@ fn decode_wait_status(raw: libc::c_int) -> ExitStatusInfo {
     }
 }
 
-/// Walks `/proc` to find all descendants of `root_pid` (catching processes that called `setsid()`)
-/// and sends `signal` to each descendant.
-fn sweep_procfs_descendants(root_pid: libc::pid_t, signal: libc::c_int) {
+fn collect_procfs_descendants(root_pid: libc::pid_t) -> Vec<(libc::pid_t, u64)> {
     let Ok(entries) = fs::read_dir("/proc") else {
-        return;
+        return Vec::new();
     };
 
-    let mut children_map: HashMap<libc::pid_t, Vec<libc::pid_t>> = HashMap::new();
+    let mut children_map: HashMap<libc::pid_t, Vec<(libc::pid_t, u64)>> = HashMap::new();
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
@@ -659,8 +674,8 @@ fn sweep_procfs_descendants(root_pid: libc::pid_t, signal: libc::c_int) {
         let Ok(pid) = name_str.parse::<libc::pid_t>() else {
             continue;
         };
-        if let Some(ppid) = read_ppid_from_proc(pid) {
-            children_map.entry(ppid).or_default().push(pid);
+        if let Some((ppid, starttime)) = read_ppid_and_starttime_from_proc(pid) {
+            children_map.entry(ppid).or_default().push((pid, starttime));
         }
     }
 
@@ -671,16 +686,22 @@ fn sweep_procfs_descendants(root_pid: libc::pid_t, signal: libc::c_int) {
 
     while let Some(curr) = queue.pop() {
         if let Some(kids) = children_map.get(&curr) {
-            for &kid in kids {
+            for &(kid, starttime) in kids {
                 if visited.insert(kid) {
-                    descendants.push(kid);
+                    descendants.push((kid, starttime));
                     queue.push(kid);
                 }
             }
         }
     }
 
-    for pid in descendants {
+    descendants
+}
+
+/// Walks `/proc` to find all descendants of `root_pid` (catching processes that called `setsid()`)
+/// and sends `signal` to each descendant.
+fn sweep_procfs_descendants(root_pid: libc::pid_t, signal: libc::c_int) {
+    for (pid, _) in collect_procfs_descendants(root_pid) {
         if pid > 1 {
             // SAFETY: `pid` was observed as a descendant of `root_pid` in `/proc`.
             let _ = unsafe { libc::kill(pid, signal) };
@@ -688,11 +709,12 @@ fn sweep_procfs_descendants(root_pid: libc::pid_t, signal: libc::c_int) {
     }
 }
 
-fn read_ppid_from_proc(pid: libc::pid_t) -> Option<libc::pid_t> {
+fn read_ppid_and_starttime_from_proc(pid: libc::pid_t) -> Option<(libc::pid_t, u64)> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let rparen = stat.rfind(')')?;
     let mut fields = stat[rparen + 1..].split_whitespace();
     let _state = fields.next()?;
-    let ppid_str = fields.next()?;
-    ppid_str.parse::<libc::pid_t>().ok()
+    let ppid = fields.next()?.parse::<libc::pid_t>().ok()?;
+    let starttime = fields.nth(17)?.parse::<u64>().ok()?;
+    Some((ppid, starttime))
 }
