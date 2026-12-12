@@ -623,10 +623,24 @@ impl Drop for ProcessLease {
 
 /// A lease shared by language bindings, allowing simultaneous reads and writes.
 /// Releasing cancels outstanding I/O before returning or discarding the process.
+/// Dropping a pending I/O future invalidates the stream and prevents reuse.
 pub struct SharedProcessLease {
     lease: RwLock<Option<ProcessLease>>,
     released: watch::Sender<bool>,
     cancelled_io: AtomicBool,
+}
+
+// Drop this before the read lock so release observes an interrupted operation.
+struct PendingLeaseIo<'a>(Option<&'a SharedProcessLease>);
+
+impl Drop for PendingLeaseIo<'_> {
+    fn drop(&mut self) {
+        if let Some(lease) = self.0 {
+            if !lease.cancelled_io.swap(true, Ordering::AcqRel) {
+                lease.released.send_replace(true);
+            }
+        }
+    }
 }
 
 impl SharedProcessLease {
@@ -654,13 +668,16 @@ impl SharedProcessLease {
             .as_ref()
             .ok_or(ReaperError::InternalChannelClosed("lease already released"))?;
         let mut released = self.released.subscribe();
+        let mut pending = PendingLeaseIo(Some(self));
         tokio::select! {
             biased;
             _ = released.wait_for(|closed| *closed) => {
-                self.cancelled_io.store(true, Ordering::Release);
-                Err(ReaperError::InternalChannelClosed("lease already released"))
+                Err(ReaperError::InternalChannelClosed("lease closed or I/O interrupted"))
             }
-            result = lease.send_raw_line(line) => result,
+            result = lease.send_raw_line(line) => {
+                pending.0 = None;
+                result
+            }
         }
     }
 
@@ -670,13 +687,16 @@ impl SharedProcessLease {
             .as_ref()
             .ok_or(ReaperError::InternalChannelClosed("lease already released"))?;
         let mut released = self.released.subscribe();
+        let mut pending = PendingLeaseIo(Some(self));
         tokio::select! {
             biased;
             _ = released.wait_for(|closed| *closed) => {
-                self.cancelled_io.store(true, Ordering::Release);
-                Err(ReaperError::InternalChannelClosed("lease already released"))
+                Err(ReaperError::InternalChannelClosed("lease closed or I/O interrupted"))
             }
-            result = lease.recv_message() => result,
+            result = lease.recv_message() => {
+                pending.0 = None;
+                result
+            }
         }
     }
 
