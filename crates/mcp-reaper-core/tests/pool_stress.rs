@@ -196,12 +196,20 @@ for line in sys.stdin:
 
     let m = pool.metrics();
     assert_eq!(m.active_leases, 0);
-    assert!(m.pool_hits >= 46, "expected heavy pool reuse, hits={}", m.pool_hits);
+    assert!(
+        m.pool_hits >= 46,
+        "expected heavy pool reuse, hits={}",
+        m.pool_hits
+    );
 
     // Wait past idle_ttl (300ms) + evictor interval (~75ms) + shutdown grace.
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
-        let alive: Vec<u32> = seen_pids.iter().copied().filter(|&p| pid_exists(p)).collect();
+        let alive: Vec<u32> = seen_pids
+            .iter()
+            .copied()
+            .filter(|&p| pid_exists(p))
+            .collect();
         if alive.is_empty() && pool.metrics().idle_instances == 0 {
             break;
         }

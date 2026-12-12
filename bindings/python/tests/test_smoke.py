@@ -43,14 +43,12 @@ async def main() -> None:
             await asyncio.sleep(0.01)
         assert "python mcp stderr ready" in read_stream.stderr_tail()
 
-    # Process must be completely dead after context manager exits
     try:
         os.kill(child_pid, 0)
         raise AssertionError(f"PID {child_pid} survived context manager exit")
     except (ProcessLookupError, OSError):
         pass
 
-    # ProcessPool smoke test
     pool = ProcessPool(max_instances_per_key=2, idle_ttl_ms=2000)
     async with pool.lease(spec) as lease:
         await asyncio.to_thread(

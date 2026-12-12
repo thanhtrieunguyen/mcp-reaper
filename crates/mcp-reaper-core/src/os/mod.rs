@@ -126,23 +126,19 @@ pub async fn teardown_tree(
     stdin_to_drop: Option<Box<dyn AsyncWrite + Send + Unpin>>,
     policy: ShutdownPolicy,
 ) -> ExitReport {
-    // Check if already exited before starting escalation.
     if let Ok(Some(status)) = handle.try_wait() {
         drop(stdin_to_drop);
-        // Still sweep any backgrounded grandchildren that outlived the wrapper.
+        // Sweep any backgrounded grandchildren that outlived the primary child.
         let _ = handle.force_kill_and_reap();
         return ExitReport::AlreadyExited(status);
     }
 
-    // Step 1: Close stdin to signal graceful EOF.
     drop(stdin_to_drop);
     if let Some(status) = wait_exit_with_timeout(handle, policy.eof_grace).await {
-        // Sweep any straggler grandchildren still alive in the process group / job.
         let _ = handle.force_kill_and_reap();
         return ExitReport::GracefulEof(status);
     }
 
-    // Step 2: Soft termination signal to entire process group (Unix).
     #[cfg(unix)]
     {
         let _ = handle.signal_term_tree();
@@ -152,7 +148,6 @@ pub async fn teardown_tree(
         }
     }
 
-    // Step 3: Hard non-catchable kill + descendant sweep + synchronous reap.
     let status = handle.force_kill_and_reap();
     ExitReport::ForceKilled(status)
 }
@@ -191,7 +186,6 @@ pub fn pid_exists(pid: u32) -> bool {
         // SAFETY: `kill(pid, 0)` probes process existence without delivering a signal.
         let rc = unsafe { libc::kill(raw_pid, 0) };
         if rc == 0 {
-            // On Linux, also check if it's a zombie ('Z') in /proc/<pid>/stat.
             #[cfg(target_os = "linux")]
             {
                 if is_linux_zombie(pid) {
@@ -201,7 +195,6 @@ pub fn pid_exists(pid: u32) -> bool {
             true
         } else {
             let err = std::io::Error::last_os_error().raw_os_error();
-            // EPERM means the process exists even though we cannot signal it.
             err == Some(libc::EPERM)
         }
     }

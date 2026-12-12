@@ -142,7 +142,7 @@ pub async fn run_stdout_pump(
     loop {
         match reader.read_buf(&mut buf).await {
             Ok(0) => {
-                // Process trailing bytes without a terminating newline if any exist.
+                // Drain trailing unterminated bytes if any exist at EOF.
                 if !buf.is_empty() {
                     if buf.len() > max_frame_bytes {
                         let _ = outbound_tx
@@ -284,11 +284,19 @@ mod tests {
     #[tokio::test]
     async fn stdout_pump_drops_noise_and_delivers_valid_jsonrpc() {
         let input = b"Server ready!\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\nnot json\n";
-        let reader: Box<dyn AsyncRead + Send + Unpin> = Box::new(std::io::Cursor::new(input.to_vec()));
+        let reader: Box<dyn AsyncRead + Send + Unpin> =
+            Box::new(std::io::Cursor::new(input.to_vec()));
         let (tx, mut rx) = mpsc::channel(8);
         let dropped = Arc::new(AtomicU64::new(0));
 
-        run_stdout_pump(reader, 1024, StdoutNoisePolicy::LogAndDrop, tx, Arc::clone(&dropped)).await;
+        run_stdout_pump(
+            reader,
+            1024,
+            StdoutNoisePolicy::LogAndDrop,
+            tx,
+            Arc::clone(&dropped),
+        )
+        .await;
 
         let msg = rx.recv().await;
         assert!(matches!(msg, Some(Ok(v)) if v["id"] == 1));
@@ -306,13 +314,17 @@ mod tests {
         run_stdout_pump(reader, 512, StdoutNoisePolicy::LogAndDrop, tx, dropped).await;
 
         let msg = rx.recv().await;
-        assert!(matches!(msg, Some(Err(ReaperError::FrameTooLarge { limit: 512 }))));
+        assert!(matches!(
+            msg,
+            Some(Err(ReaperError::FrameTooLarge { limit: 512 }))
+        ));
     }
 
     #[tokio::test]
     async fn stdout_pump_strict_mode_errors_on_noise() {
         let input = b"console.log noise\n";
-        let reader: Box<dyn AsyncRead + Send + Unpin> = Box::new(std::io::Cursor::new(input.to_vec()));
+        let reader: Box<dyn AsyncRead + Send + Unpin> =
+            Box::new(std::io::Cursor::new(input.to_vec()));
         let (tx, mut rx) = mpsc::channel(4);
         let dropped = Arc::new(AtomicU64::new(0));
 

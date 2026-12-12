@@ -106,7 +106,6 @@ impl OsProcessBackend for LinuxBackend {
                 .await
                 .map_err(|_| ReaperError::InternalChannelClosed("reaper-spawner reply"))??;
 
-            // Convert parent ends of stdio pipes to non-blocking Tokio Unix pipes.
             set_nonblocking(raw.stdin_w.as_raw_fd())?;
             set_nonblocking(raw.stdout_r.as_raw_fd())?;
             set_nonblocking(raw.stderr_r.as_raw_fd())?;
@@ -235,14 +234,11 @@ impl OsProcessHandle for LinuxProcessHandle {
     }
 
     fn force_kill_and_reap(&self) -> ExitStatusInfo {
-        // 1. Kill entire process group immediately.
         // SAFETY: `self.pgid > 0` is the child's dedicated process group.
         let _ = unsafe { libc::kill(-self.pgid, libc::SIGKILL) };
 
-        // 2. Sweep any descendants that may have escaped the process group via setsid().
         sweep_procfs_descendants(self.pid, libc::SIGKILL);
 
-        // 3. Reap primary child and disarm/reap watchdog.
         let Ok(mut guard) = self.state.lock() else {
             return ExitStatusInfo {
                 code: None,
@@ -287,10 +283,7 @@ impl Drop for LinuxProcessHandle {
     }
 }
 
-fn spawn_on_dedicated_thread(
-    spec: &ServerSpec,
-    policy: ShutdownPolicy,
-) -> Result<RawLinuxSpawn> {
+fn spawn_on_dedicated_thread(spec: &ServerSpec, policy: ShutdownPolicy) -> Result<RawLinuxSpawn> {
     let (stdin_r, stdin_w) = create_pipe_cloexec()?;
     let (stdout_r, stdout_w) = create_pipe_cloexec()?;
     let (stderr_r, stderr_w) = create_pipe_cloexec()?;

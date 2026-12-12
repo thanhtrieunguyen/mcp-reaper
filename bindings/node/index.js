@@ -182,6 +182,4 @@ class ProcessPool {
 module.exports = {
   SupervisedStdioTransport,
   ProcessPool,
-  NativeManagedProcess: native.NativeManagedProcess,
-  NativeProcessPool: native.NativeProcessPool,
 };

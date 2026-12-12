@@ -18,7 +18,6 @@ function pidExists(pid) {
 }
 
 function getRssKb(pid) {
-  // Best-effort RSS lookup without crashing on missing tools.
   return new Promise((resolve) => {
     const isWin = process.platform === "win32";
     const cmd = isWin ? "powershell" : "ps";

@@ -8,7 +8,6 @@
 #[cfg(unix)]
 fn main() {
     use std::env;
-    use std::process::ExitCode;
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -49,7 +48,6 @@ fn main() {
                 // Parent explicitly disarmed the watchdog during clean teardown.
                 // SAFETY: `death_fd` is owned by this process and closed once before exit.
                 let _ = unsafe { libc::close(death_fd) };
-                let _ = ExitCode::SUCCESS;
                 std::process::exit(0);
             }
             continue;
@@ -72,7 +70,6 @@ fn main() {
     if grace_ms > 0 {
         let deadline = Instant::now() + Duration::from_millis(grace_ms);
         while Instant::now() < deadline {
-            // Probe whether any process remains in the group.
             // SAFETY: signal 0 checks process group existence without sending a signal.
             let probe = unsafe { libc::kill(-pgid, 0) };
             if probe != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {

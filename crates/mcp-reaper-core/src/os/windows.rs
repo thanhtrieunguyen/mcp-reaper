@@ -29,9 +29,9 @@ use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
     DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE,
-    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
-    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW,
-    TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES,
+    STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
 use crate::config::{ServerSpec, ShutdownPolicy};
@@ -180,7 +180,6 @@ impl Drop for WindowsProcessHandle {
 }
 
 fn spawn_windows_contained(spec: &ServerSpec) -> Result<SpawnedProcess> {
-    // 1. Create Job Object with KILL_ON_JOB_CLOSE.
     // SAFETY: Creating an unnamed Job Object with default security attributes is safe.
     let job = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
     if job.is_null() {
@@ -206,7 +205,6 @@ fn spawn_windows_contained(spec: &ServerSpec) -> Result<SpawnedProcess> {
         return Err(ReaperError::Io(err));
     }
 
-    // 2. Create inheritable stdio pipes, then strip inherit flag on parent ends.
     let (stdin_r, stdin_w) = create_pipe_pair(true)?;
     let (stdout_r, stdout_w) = create_pipe_pair(false)?;
     let (stderr_r, stderr_w) = create_pipe_pair(false)?;
@@ -267,7 +265,6 @@ fn spawn_windows_contained(spec: &ServerSpec) -> Result<SpawnedProcess> {
     };
     drop(attr_list);
 
-    // Always close child ends of pipes in parent immediately after CreateProcessW.
     // SAFETY: `stdin_r`, `stdout_w`, `stderr_w` were created by `create_pipe_pair` and are closed once.
     unsafe {
         CloseHandle(stdin_r);
@@ -290,7 +287,7 @@ fn spawn_windows_contained(spec: &ServerSpec) -> Result<SpawnedProcess> {
         });
     }
 
-    // 3. Assign suspended process to Job Object BEFORE resuming thread.
+    // Assign suspended process to Job Object before resuming so no grandchild can escape.
     // SAFETY: Both `job` and `proc_info.hProcess` are valid handles.
     let assigned = unsafe { AssignProcessToJobObject(job, proc_info.hProcess) };
     if assigned == 0 {
@@ -311,7 +308,6 @@ fn spawn_windows_contained(spec: &ServerSpec) -> Result<SpawnedProcess> {
         });
     }
 
-    // 4. Resume the child's primary thread now that it is inside the Job Object.
     // SAFETY: `proc_info.hThread` is a valid suspended thread handle.
     let resume_rc = unsafe { ResumeThread(proc_info.hThread) };
     if resume_rc == u32::MAX {
@@ -384,7 +380,8 @@ impl ProcThreadAttributeList {
         }
 
         let mut buffer = vec![0u8; size];
-        let attr_list = buffer.as_mut_ptr().cast::<std::ffi::c_void>() as LPPROC_THREAD_ATTRIBUTE_LIST;
+        let attr_list =
+            buffer.as_mut_ptr().cast::<std::ffi::c_void>() as LPPROC_THREAD_ATTRIBUTE_LIST;
         // SAFETY: `buffer` is `size` bytes long as returned by `InitializeProcThreadAttributeList`.
         let init_ok = unsafe { InitializeProcThreadAttributeList(attr_list, 1, 0, &mut size) };
         if init_ok == 0 {

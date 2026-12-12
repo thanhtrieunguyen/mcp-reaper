@@ -1,12 +1,18 @@
-# Build artifacts
+# Build & native artifacts
 target/
 node_modules/
 .venv/
 dist/
 *.whl
 *.node
+*.dll
+*.so
+*.dylib
+*.exe
+*.pdb
 *.tar.gz
 *.tgz
+*.zip
 
 # Python caches
 __pycache__/
@@ -20,6 +26,13 @@ Cargo.lock
 bindings/node/LICENSE-MIT
 bindings/node/LICENSE-APACHE
 
-# OS files
+# Temp & logs
+*.log
+*.tmp
+*.bak
+
+# IDE & OS files
+.vscode/
+.idea/
 .DS_Store
 Thumbs.db

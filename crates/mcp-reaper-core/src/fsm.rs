@@ -74,37 +74,30 @@ impl ProcessState {
     /// Returns `true` if transitioning directly from `self` to `next` is permitted by the FSM.
     #[must_use]
     pub const fn can_transition_to(self, next: Self) -> bool {
-        match (self, next) {
-            // Initial spawn
-            (Self::Idle, Self::Spawning) => true,
-            // Spawn outcomes
-            (Self::Spawning, Self::Ready) => true,
-            (Self::Spawning, Self::Restarting(_)) => true,
-            (Self::Spawning, Self::Terminating) => true,
-            (Self::Spawning, Self::Dead) => true,
-            // Pool checkout / release cycle
-            (Self::Ready, Self::Busy) => true,
-            (Self::Busy, Self::Ready) => true,
-            // Graceful draining or direct escalation
-            (Self::Ready, Self::Draining) => true,
-            (Self::Busy, Self::Draining) => true,
-            (Self::Ready, Self::Terminating) => true,
-            (Self::Busy, Self::Terminating) => true,
-            (Self::Draining, Self::Terminating) => true,
-            (Self::Draining, Self::Dead) => true,
-            // Terminating outcomes
-            (Self::Terminating, Self::Dead) => true,
-            (Self::Terminating, Self::Restarting(_)) => true,
-            // Restart / Circuit breaker outcomes
-            (Self::Restarting(_), Self::Spawning) => true,
-            (Self::Restarting(_), Self::CircuitOpen) => true,
-            (Self::Restarting(_), Self::Terminating) => true,
-            (Self::Restarting(_), Self::Dead) => true,
-            // Circuit breaker recovery or final teardown
-            (Self::CircuitOpen, Self::Spawning) => true,
-            (Self::CircuitOpen, Self::Dead) => true,
-            _ => false,
-        }
+        matches!(
+            (self, next),
+            (Self::Idle, Self::Spawning)
+                | (Self::Spawning, Self::Ready)
+                | (Self::Spawning, Self::Restarting(_))
+                | (Self::Spawning, Self::Terminating)
+                | (Self::Spawning, Self::Dead)
+                | (Self::Ready, Self::Busy)
+                | (Self::Busy, Self::Ready)
+                | (Self::Ready, Self::Draining)
+                | (Self::Busy, Self::Draining)
+                | (Self::Ready, Self::Terminating)
+                | (Self::Busy, Self::Terminating)
+                | (Self::Draining, Self::Terminating)
+                | (Self::Draining, Self::Dead)
+                | (Self::Terminating, Self::Dead)
+                | (Self::Terminating, Self::Restarting(_))
+                | (Self::Restarting(_), Self::Spawning)
+                | (Self::Restarting(_), Self::CircuitOpen)
+                | (Self::Restarting(_), Self::Terminating)
+                | (Self::Restarting(_), Self::Dead)
+                | (Self::CircuitOpen, Self::Spawning)
+                | (Self::CircuitOpen, Self::Dead)
+        )
     }
 }
 
@@ -160,11 +153,7 @@ impl StateMachine {
     }
 
     /// Atomically transitions only if the current state equals `expected`.
-    pub fn compare_and_transition(
-        &self,
-        expected: ProcessState,
-        next: ProcessState,
-    ) -> Result<()> {
+    pub fn compare_and_transition(&self, expected: ProcessState, next: ProcessState) -> Result<()> {
         if !expected.can_transition_to(next) {
             return Err(ReaperError::InvalidStateTransition {
                 from: expected,
@@ -216,11 +205,26 @@ mod tests {
     #[test]
     fn happy_path_lifecycle_transitions() {
         let fsm = StateMachine::new(ProcessState::Idle);
-        assert_eq!(fsm.transition(ProcessState::Spawning).ok(), Some(ProcessState::Idle));
-        assert_eq!(fsm.transition(ProcessState::Ready).ok(), Some(ProcessState::Spawning));
-        assert_eq!(fsm.transition(ProcessState::Busy).ok(), Some(ProcessState::Ready));
-        assert_eq!(fsm.transition(ProcessState::Ready).ok(), Some(ProcessState::Busy));
-        assert_eq!(fsm.transition(ProcessState::Draining).ok(), Some(ProcessState::Ready));
+        assert_eq!(
+            fsm.transition(ProcessState::Spawning).ok(),
+            Some(ProcessState::Idle)
+        );
+        assert_eq!(
+            fsm.transition(ProcessState::Ready).ok(),
+            Some(ProcessState::Spawning)
+        );
+        assert_eq!(
+            fsm.transition(ProcessState::Busy).ok(),
+            Some(ProcessState::Ready)
+        );
+        assert_eq!(
+            fsm.transition(ProcessState::Ready).ok(),
+            Some(ProcessState::Busy)
+        );
+        assert_eq!(
+            fsm.transition(ProcessState::Draining).ok(),
+            Some(ProcessState::Ready)
+        );
         assert_eq!(
             fsm.transition(ProcessState::Terminating).ok(),
             Some(ProcessState::Draining)

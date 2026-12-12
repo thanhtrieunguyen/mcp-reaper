@@ -61,8 +61,14 @@ async fn test_grandchild_tree_cleanup() {
     let g2_pid = msg["result"]["g2"].as_u64().expect("g2 pid") as u32;
 
     assert!(pid_exists(child_pid), "child must be alive before shutdown");
-    assert!(pid_exists(g1_pid), "grandchild 1 must be alive before shutdown");
-    assert!(pid_exists(g2_pid), "grandchild 2 must be alive before shutdown");
+    assert!(
+        pid_exists(g1_pid),
+        "grandchild 1 must be alive before shutdown"
+    );
+    assert!(
+        pid_exists(g2_pid),
+        "grandchild 2 must be alive before shutdown"
+    );
 
     let _report = proc.shutdown().await;
 
@@ -165,7 +171,9 @@ async fn test_sigkill_without_watchdog_binary() {
     }
     #[cfg(windows)]
     {
-        harness.kill().expect("TerminateProcess on isolated harness");
+        harness
+            .kill()
+            .expect("TerminateProcess on isolated harness");
     }
 
     let _ = harness.wait();

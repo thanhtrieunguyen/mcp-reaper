@@ -39,7 +39,6 @@ async function main() {
 
   await transport.send({ jsonrpc: "2.0", id: 42, method: "ping" });
 
-  // Wait for echoed response
   const deadline = Date.now() + 3000;
   while (received.length < 1 && Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 20));
@@ -53,7 +52,6 @@ async function main() {
   await transport.close();
   assert.equal(closed, true);
 
-  // Verify process is dead
   let alive = true;
   try {
     process.kill(pid, 0);
@@ -62,7 +60,6 @@ async function main() {
   }
   assert.equal(alive, false, `PID ${pid} should be dead after close()`);
 
-  // Quick ProcessPool smoke test
   const pool = new ProcessPool({ maxInstancesPerKey: 2, idleTtlMs: 2000 });
   const lease = await pool.acquire({
     command: PYTHON_CMD,

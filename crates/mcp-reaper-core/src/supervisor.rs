@@ -133,10 +133,11 @@ impl ManagedProcess {
 
     /// Serializes a JSON-RPC message as NDJSON and flushes it to the child's `stdin`.
     pub async fn send_message(&self, message: &serde_json::Value) -> Result<()> {
-        let mut encoded = serde_json::to_vec(message).map_err(|err| ReaperError::MalformedFrame {
-            reason: err.to_string(),
-            preview: "<outbound json>".to_string(),
-        })?;
+        let mut encoded =
+            serde_json::to_vec(message).map_err(|err| ReaperError::MalformedFrame {
+                reason: err.to_string(),
+                preview: "<outbound json>".to_string(),
+            })?;
         encoded.push(b'\n');
         self.send_raw_bytes(&encoded).await
     }
@@ -292,7 +293,6 @@ impl CircuitBreaker {
 
     /// Records a failure at `now`, returning `(consecutive_failures, tripped_open, backoff_delay)`.
     pub fn record_failure(&mut self, now: Instant) -> (u32, bool, Duration) {
-        // Evict failures older than `failure_window`.
         while let Some(&front) = self.recent_failures.front() {
             if now.saturating_duration_since(front) > self.policy.failure_window {
                 self.recent_failures.pop_front();

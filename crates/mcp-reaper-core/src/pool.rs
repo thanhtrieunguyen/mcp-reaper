@@ -64,7 +64,6 @@ struct PoolInner {
     closed: AtomicBool,
     evictor_started: AtomicBool,
     evictor_handle: Mutex<Option<JoinHandle<()>>>,
-    // Metrics counters
     active_leases: AtomicUsize,
     idle_instances: AtomicUsize,
     total_spawns: AtomicU64,
@@ -186,7 +185,6 @@ impl ProcessPool {
         let key = spec.canonical_hash();
         let entry = self.entry_for_key(key)?;
 
-        // 1. Check circuit breaker and determine any pending backoff delay.
         let backoff_delay = {
             let cb = entry
                 .circuit_breaker
@@ -203,14 +201,13 @@ impl ProcessPool {
             if failures > 0 {
                 // Use equal-jitter truncated exponential backoff within [cap/2, cap]
                 // so repeated crash-loop attempts always back off measurably.
-                let cap = self.inner.config.backoff_policy.ceiling_for_attempt(failures);
-                let half = cap / 2;
-                let jitter = self
+                let cap = self
                     .inner
                     .config
                     .backoff_policy
-                    .jittered_delay(failures)
-                    / 2;
+                    .ceiling_for_attempt(failures);
+                let half = cap / 2;
+                let jitter = self.inner.config.backoff_policy.jittered_delay(failures) / 2;
                 Some(half + jitter)
             } else {
                 None
@@ -223,7 +220,6 @@ impl ProcessPool {
             }
         }
 
-        // 2. Acquire per-key and global semaphore permits within `acquire_timeout`.
         let acquire_deadline = tokio::time::Instant::now() + self.inner.config.acquire_timeout;
 
         let key_permit = tokio::time::timeout_at(
@@ -246,7 +242,6 @@ impl ProcessPool {
             return Err(ReaperError::PoolClosed);
         }
 
-        // 3. Try popping a warm, healthy idle instance.
         while let Some(idle) = pop_idle(&entry) {
             self.inner.idle_instances.fetch_sub(1, Ordering::AcqRel);
             if idle.process.is_alive()
@@ -265,13 +260,11 @@ impl ProcessPool {
                     pool: Arc::clone(&self.inner),
                 });
             }
-            // Evict dead/expired/unhealthy instance asynchronously.
             tokio::spawn(async move {
                 let _ = idle.process.shutdown().await;
             });
         }
 
-        // 4. Cold-spawn a fresh supervised instance.
         match ManagedProcess::spawn_with_backend(
             spec,
             self.inner.config.shutdown_policy,
@@ -422,12 +415,9 @@ impl Drop for ProcessLease {
         let closed = self.pool.closed.load(Ordering::Acquire);
 
         if !alive || self.tainted {
-            // Record crash/taint failure on the circuit breaker so crash loops trip it.
-            if !alive || self.tainted {
-                self.pool.total_failures.fetch_add(1, Ordering::Relaxed);
-                if let Ok(mut cb) = self.entry.circuit_breaker.lock() {
-                    let _ = cb.record_failure(Instant::now());
-                }
+            self.pool.total_failures.fetch_add(1, Ordering::Relaxed);
+            if let Ok(mut cb) = self.entry.circuit_breaker.lock() {
+                let _ = cb.record_failure(Instant::now());
             }
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn(async move {

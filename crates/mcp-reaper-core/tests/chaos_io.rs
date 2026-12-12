@@ -4,9 +4,7 @@
 
 use std::time::Duration;
 
-use mcp_reaper_core::{
-    ManagedProcess, ReaperError, ServerSpec, ShutdownPolicy, StdoutNoisePolicy,
-};
+use mcp_reaper_core::{ManagedProcess, ReaperError, ServerSpec, ShutdownPolicy, StdoutNoisePolicy};
 
 #[cfg(windows)]
 const PYTHON_CMD: &str = "python";
@@ -75,14 +73,16 @@ t.join()
         tail.len(),
         stderr_cap
     );
-    assert!(!tail.is_empty(), "expected drained stderr bytes in ring buffer");
+    assert!(
+        !tail.is_empty(),
+        "expected drained stderr bytes in ring buffer"
+    );
 
     let _ = proc.shutdown().await;
 }
 
 #[tokio::test]
 async fn test_stdout_noise_and_oversized_frame() {
-    // Part 1: LogAndDrop ignores console.log startup noise while delivering valid JSON-RPC frames.
     let noise_script = r#"
 import sys
 sys.stdout.write("Server ready\n")
@@ -107,7 +107,6 @@ sys.stdout.flush()
     assert_eq!(proc.dropped_noise_count(), 2);
     let _ = proc.shutdown().await;
 
-    // Part 2: Oversized frame exceeding max_frame_bytes terminates cleanly with FrameTooLarge.
     let limit = 4096usize;
     let oversized_script = r#"
 import sys
