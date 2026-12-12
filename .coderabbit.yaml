@@ -1,0 +1,31 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+version: 2
+language: "en-US"
+
+reviews:
+  profile: "chill"
+  auto_review:
+    enabled: true
+    drafts: false
+  path_instructions:
+    - path: "crates/**"
+      instructions: |
+        - Enforce `#![deny(clippy::unwrap_used, clippy::expect_used)]`: reject `.unwrap()` or `.expect()` outside test modules.
+        - Require an accurate `// SAFETY:` comment explaining invariants above every `unsafe` block.
+        - Check cross-OS process containment invariants across Linux, macOS, and Windows:
+          * Linux: post-`fork()` code must remain async-signal-safe (no heap allocations, locks, or logging).
+          * macOS: verify `libproc` PID-reuse checks and `PIPE_CLOEXEC_LOCK` protections.
+          * Windows: verify `CREATE_SUSPENDED` Job Object assignment and explicit handle inheritance lists (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`).
+        - Ensure stderr draining remains continuous to avoid OS pipe buffer deadlocks.
+    - path: "bindings/node/**"
+      instructions: |
+        - Verify `index.js`, `index.d.ts`, and `src/lib.rs` `#[napi]` exports stay in 1:1 sync.
+        - Ensure `package.json` `version` and `optionalDependencies` platform package versions match.
+    - path: "bindings/python/**"
+      instructions: |
+        - Verify `python/mcp_reaper/__init__.py`, `python/mcp_reaper/__init__.pyi`, and `src/lib.rs` PyO3 exports stay in 1:1 sync.
+        - Ensure `bindings/python/python/mcp_reaper/py.typed` is preserved.
+    - path: ".github/workflows/**"
+      instructions: |
+        - Verify shell syntax compatibility across `ubuntu-latest`, `macos-latest`, and `windows-latest` (`shell: bash` or valid PowerShell).
+        - Ensure release publish steps remain idempotent on retries.
