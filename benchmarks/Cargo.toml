@@ -1,0 +1,17 @@
+[package]
+name = "mcp-reaper-benchmarks"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[[bench]]
+name = "pool_vs_spawn"
+harness = false
+
+[dependencies]
+mcp-reaper-core = { path = "../crates/mcp-reaper-core" }
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+criterion = { version = "0.5", features = ["async_tokio"] }

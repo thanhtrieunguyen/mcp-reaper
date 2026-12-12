@@ -1,0 +1,35 @@
+[package]
+name = "mcp-reaper-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+description = "Zero-leak cross-platform Stdio MCP process supervisor, orphan reaper, and connection pool"
+homepage = "https://github.com/thanhtrieunguyen/mcp-reaper"
+documentation = "https://docs.rs/mcp-reaper-core"
+readme = "../../README.md"
+keywords = ["mcp", "stdio", "process", "supervisor", "reaper"]
+categories = ["asynchronous", "os", "development-tools"]
+exclude = ["tests/*", "target/*"]
+
+[[bin]]
+name = "reaper-sigkill-harness"
+path = "tests/helpers/sigkill_harness.rs"
+
+[dependencies]
+bytes.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true

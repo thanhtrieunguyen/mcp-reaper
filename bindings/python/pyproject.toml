@@ -1,0 +1,42 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "mcp-reaper"
+version = "0.1.0"
+description = "Zero-leak cross-platform Stdio MCP process supervisor and connection pool"
+readme = "../../README.md"
+requires-python = ">=3.9"
+license = { text = "MIT OR Apache-2.0" }
+keywords = ["mcp", "stdio", "process", "supervisor", "reaper"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Typing :: Typed",
+]
+
+[project.urls]
+Homepage = "https://github.com/thanhtrieunguyen/mcp-reaper"
+Repository = "https://github.com/thanhtrieunguyen/mcp-reaper"
+Issues = "https://github.com/thanhtrieunguyen/mcp-reaper/issues"
+Documentation = "https://github.com/thanhtrieunguyen/mcp-reaper#readme"
+
+[tool.maturin]
+python-source = "python"
+module-name = "mcp_reaper._native"
+features = ["pyo3/extension-module"]

@@ -1,0 +1,509 @@
+//! Keyed MCP process pool with RAII `ProcessLease` guards, semaphore concurrency
+//! bounds, idle TTL eviction, circuit breaker protection, and live metrics.
+
+use std::collections::{HashMap, VecDeque};
+use std::ops::Deref;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::task::JoinHandle;
+
+use crate::config::{PoolConfig, ServerSpec};
+use crate::error::{ReaperError, Result};
+use crate::os::{ExitReport, OsProcessBackend, default_backend};
+use crate::supervisor::{CircuitBreaker, ManagedProcess};
+
+/// Summary returned by `ProcessPool::shutdown_all`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ShutdownSummary {
+    /// Number of pooled idle processes torn down.
+    pub processes_terminated: usize,
+    /// Number of processes that exited gracefully via EOF or SIGTERM.
+    pub graceful_exits: usize,
+    /// Number of processes that required hard force-kill.
+    pub force_killed: usize,
+}
+
+/// Point-in-time metrics snapshot for observability and telemetry.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PoolMetricsSnapshot {
+    /// Currently checked-out leases across all keys.
+    pub active_leases: usize,
+    /// Currently idle processes sitting in pool queues.
+    pub idle_instances: usize,
+    /// Total cold spawns completed since pool creation.
+    pub total_spawns: u64,
+    /// Total acquisitions served from warm idle instances.
+    pub pool_hits: u64,
+    /// Total idle instances evicted after exceeding `idle_ttl`.
+    pub idle_evictions: u64,
+    /// Total failed spawns or crashed leases recorded by circuit breakers.
+    pub total_failures: u64,
+    /// Total acquisitions rejected while a circuit breaker was open.
+    pub circuit_breaker_rejections: u64,
+}
+
+struct IdleInstance {
+    process: ManagedProcess,
+    last_returned_at: Instant,
+}
+
+struct PoolEntry {
+    semaphore: Arc<Semaphore>,
+    idle_queue: Mutex<VecDeque<IdleInstance>>,
+    circuit_breaker: Mutex<CircuitBreaker>,
+}
+
+struct PoolInner {
+    config: PoolConfig,
+    backend: Box<dyn OsProcessBackend>,
+    global_semaphore: Arc<Semaphore>,
+    entries: Mutex<HashMap<[u8; 32], Arc<PoolEntry>>>,
+    closed: AtomicBool,
+    evictor_started: AtomicBool,
+    evictor_handle: Mutex<Option<JoinHandle<()>>>,
+    // Metrics counters
+    active_leases: AtomicUsize,
+    idle_instances: AtomicUsize,
+    total_spawns: AtomicU64,
+    pool_hits: AtomicU64,
+    idle_evictions: AtomicU64,
+    total_failures: AtomicU64,
+    circuit_breaker_rejections: AtomicU64,
+}
+
+/// Thread-safe, cloneable keyed pool of supervised MCP stdio processes.
+#[derive(Clone)]
+pub struct ProcessPool {
+    inner: Arc<PoolInner>,
+}
+
+impl ProcessPool {
+    /// Creates a new `ProcessPool` with the default OS containment backend.
+    pub fn new(config: PoolConfig) -> Result<Self> {
+        Self::with_backend(config, default_backend())
+    }
+
+    /// Creates a new `ProcessPool` with an explicit `OsProcessBackend`.
+    pub fn with_backend(config: PoolConfig, backend: Box<dyn OsProcessBackend>) -> Result<Self> {
+        if config.max_instances_per_key == 0 {
+            return Err(ReaperError::InvalidConfig(
+                "PoolConfig::max_instances_per_key must be > 0".to_string(),
+            ));
+        }
+        if config.max_total_instances < config.max_instances_per_key {
+            return Err(ReaperError::InvalidConfig(
+                "PoolConfig::max_total_instances must be >= max_instances_per_key".to_string(),
+            ));
+        }
+
+        let inner = Arc::new(PoolInner {
+            global_semaphore: Arc::new(Semaphore::new(config.max_total_instances)),
+            config,
+            backend,
+            entries: Mutex::new(HashMap::new()),
+            closed: AtomicBool::new(false),
+            evictor_started: AtomicBool::new(false),
+            evictor_handle: Mutex::new(None),
+            active_leases: AtomicUsize::new(0),
+            idle_instances: AtomicUsize::new(0),
+            total_spawns: AtomicU64::new(0),
+            pool_hits: AtomicU64::new(0),
+            idle_evictions: AtomicU64::new(0),
+            total_failures: AtomicU64::new(0),
+            circuit_breaker_rejections: AtomicU64::new(0),
+        });
+
+        let pool = Self { inner };
+        pool.ensure_evictor_started();
+        Ok(pool)
+    }
+
+    fn ensure_evictor_started(&self) {
+        if self.inner.config.idle_ttl.is_zero() {
+            return;
+        }
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        if self
+            .inner
+            .evictor_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+
+        let weak = Arc::downgrade(&self.inner);
+        let interval = (self.inner.config.idle_ttl / 4).max(Duration::from_millis(20));
+
+        let handle = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                ticker.tick().await;
+                let Some(inner) = weak.upgrade() else {
+                    break;
+                };
+                if inner.closed.load(Ordering::Acquire) {
+                    break;
+                }
+                evict_expired_idle(&inner).await;
+            }
+        });
+
+        if let Ok(mut guard) = self.inner.evictor_handle.lock() {
+            *guard = Some(handle);
+        }
+    }
+
+    fn entry_for_key(&self, key: [u8; 32]) -> Result<Arc<PoolEntry>> {
+        let mut map = self
+            .inner
+            .entries
+            .lock()
+            .map_err(|_| ReaperError::InternalChannelClosed("pool entries mutex"))?;
+        Ok(Arc::clone(map.entry(key).or_insert_with(|| {
+            Arc::new(PoolEntry {
+                semaphore: Arc::new(Semaphore::new(self.inner.config.max_instances_per_key)),
+                idle_queue: Mutex::new(VecDeque::new()),
+                circuit_breaker: Mutex::new(CircuitBreaker::new(self.inner.config.backoff_policy)),
+            })
+        })))
+    }
+
+    /// Acquires an exclusive `ProcessLease` for `spec`, reusing a healthy idle instance
+    /// when available or cold-spawning a new contained process otherwise.
+    pub async fn acquire(&self, spec: &ServerSpec) -> Result<ProcessLease> {
+        if self.inner.closed.load(Ordering::Acquire) {
+            return Err(ReaperError::PoolClosed);
+        }
+        self.ensure_evictor_started();
+
+        let key = spec.canonical_hash();
+        let entry = self.entry_for_key(key)?;
+
+        // 1. Check circuit breaker and determine any pending backoff delay.
+        let backoff_delay = {
+            let cb = entry
+                .circuit_breaker
+                .lock()
+                .map_err(|_| ReaperError::InternalChannelClosed("circuit breaker mutex"))?;
+            let now = Instant::now();
+            if let Some(retry_after) = cb.open_remaining(now) {
+                self.inner
+                    .circuit_breaker_rejections
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(ReaperError::CircuitBreakerOpen { retry_after });
+            }
+            let failures = cb.consecutive_failures();
+            if failures > 0 {
+                // Use equal-jitter truncated exponential backoff within [cap/2, cap]
+                // so repeated crash-loop attempts always back off measurably.
+                let cap = self.inner.config.backoff_policy.ceiling_for_attempt(failures);
+                let half = cap / 2;
+                let jitter = self
+                    .inner
+                    .config
+                    .backoff_policy
+                    .jittered_delay(failures)
+                    / 2;
+                Some(half + jitter)
+            } else {
+                None
+            }
+        };
+
+        if let Some(delay) = backoff_delay {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+        }
+
+        // 2. Acquire per-key and global semaphore permits within `acquire_timeout`.
+        let acquire_deadline = tokio::time::Instant::now() + self.inner.config.acquire_timeout;
+
+        let key_permit = tokio::time::timeout_at(
+            acquire_deadline,
+            Arc::clone(&entry.semaphore).acquire_owned(),
+        )
+        .await
+        .map_err(|_| ReaperError::AcquireTimeout(self.inner.config.acquire_timeout))?
+        .map_err(|_| ReaperError::PoolClosed)?;
+
+        let global_permit = tokio::time::timeout_at(
+            acquire_deadline,
+            Arc::clone(&self.inner.global_semaphore).acquire_owned(),
+        )
+        .await
+        .map_err(|_| ReaperError::AcquireTimeout(self.inner.config.acquire_timeout))?
+        .map_err(|_| ReaperError::PoolClosed)?;
+
+        if self.inner.closed.load(Ordering::Acquire) {
+            return Err(ReaperError::PoolClosed);
+        }
+
+        // 3. Try popping a warm, healthy idle instance.
+        while let Some(idle) = pop_idle(&entry) {
+            self.inner.idle_instances.fetch_sub(1, Ordering::AcqRel);
+            if idle.process.is_alive()
+                && idle.last_returned_at.elapsed() <= self.inner.config.idle_ttl
+                && health_probe(&idle.process, self.inner.config.probe_timeout).await
+                && idle.process.mark_busy().is_ok()
+            {
+                self.inner.pool_hits.fetch_add(1, Ordering::Relaxed);
+                self.inner.active_leases.fetch_add(1, Ordering::AcqRel);
+                return Ok(ProcessLease {
+                    process: Some(idle.process),
+                    tainted: false,
+                    _key_permit: key_permit,
+                    _global_permit: global_permit,
+                    entry,
+                    pool: Arc::clone(&self.inner),
+                });
+            }
+            // Evict dead/expired/unhealthy instance asynchronously.
+            tokio::spawn(async move {
+                let _ = idle.process.shutdown().await;
+            });
+        }
+
+        // 4. Cold-spawn a fresh supervised instance.
+        match ManagedProcess::spawn_with_backend(
+            spec,
+            self.inner.config.shutdown_policy,
+            self.inner.backend.as_ref(),
+        )
+        .await
+        {
+            Ok(proc) => {
+                // Do NOT reset circuit breaker until the process survives and returns healthy,
+                // otherwise crash-looping binaries that exit immediately after exec reset the breaker.
+                proc.mark_busy()?;
+                self.inner.total_spawns.fetch_add(1, Ordering::Relaxed);
+                self.inner.active_leases.fetch_add(1, Ordering::AcqRel);
+                Ok(ProcessLease {
+                    process: Some(proc),
+                    tainted: false,
+                    _key_permit: key_permit,
+                    _global_permit: global_permit,
+                    entry,
+                    pool: Arc::clone(&self.inner),
+                })
+            }
+            Err(err) => {
+                self.inner.total_failures.fetch_add(1, Ordering::Relaxed);
+                if let Ok(mut cb) = entry.circuit_breaker.lock() {
+                    let _ = cb.record_failure(Instant::now());
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Shuts down all idle processes across every key and prevents new acquisitions.
+    pub async fn shutdown_all(&self) -> ShutdownSummary {
+        self.inner.closed.store(true, Ordering::Release);
+        if let Ok(mut h) = self.inner.evictor_handle.lock() {
+            if let Some(handle) = h.take() {
+                handle.abort();
+            }
+        }
+
+        let entries: Vec<Arc<PoolEntry>> = self
+            .inner
+            .entries
+            .lock()
+            .map(|m| m.values().cloned().collect())
+            .unwrap_or_default();
+
+        let mut to_shutdown = Vec::new();
+        for entry in entries {
+            if let Ok(mut queue) = entry.idle_queue.lock() {
+                while let Some(idle) = queue.pop_front() {
+                    self.inner.idle_instances.fetch_sub(1, Ordering::AcqRel);
+                    to_shutdown.push(idle.process);
+                }
+            }
+        }
+
+        let mut summary = ShutdownSummary::default();
+        for proc in to_shutdown {
+            let report = proc.shutdown().await;
+            summary.processes_terminated += 1;
+            match report {
+                ExitReport::GracefulEof(_)
+                | ExitReport::GracefulTerm(_)
+                | ExitReport::AlreadyExited(_) => summary.graceful_exits += 1,
+                ExitReport::ForceKilled(_) => summary.force_killed += 1,
+            }
+        }
+        summary
+    }
+
+    /// Returns a point-in-time snapshot of pool metrics.
+    #[must_use]
+    pub fn metrics(&self) -> PoolMetricsSnapshot {
+        PoolMetricsSnapshot {
+            active_leases: self.inner.active_leases.load(Ordering::Acquire),
+            idle_instances: self.inner.idle_instances.load(Ordering::Acquire),
+            total_spawns: self.inner.total_spawns.load(Ordering::Relaxed),
+            pool_hits: self.inner.pool_hits.load(Ordering::Relaxed),
+            idle_evictions: self.inner.idle_evictions.load(Ordering::Relaxed),
+            total_failures: self.inner.total_failures.load(Ordering::Relaxed),
+            circuit_breaker_rejections: self
+                .inner
+                .circuit_breaker_rejections
+                .load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Exclusive RAII lease for a pooled `ManagedProcess`.
+///
+/// Dropping a healthy `ProcessLease` returns the process to the pool's idle queue.
+/// Dropping a tainted or crashed `ProcessLease` records a failure on the key's
+/// circuit breaker and tears down the process tree asynchronously.
+pub struct ProcessLease {
+    process: Option<ManagedProcess>,
+    tainted: bool,
+    _key_permit: OwnedSemaphorePermit,
+    _global_permit: OwnedSemaphorePermit,
+    entry: Arc<PoolEntry>,
+    pool: Arc<PoolInner>,
+}
+
+impl ProcessLease {
+    /// Marks this lease as tainted so it will be torn down rather than returned to the idle pool.
+    pub fn taint(&mut self) {
+        self.tainted = true;
+    }
+
+    /// Returns the underlying `ManagedProcess` reference.
+    #[must_use]
+    pub fn process(&self) -> Option<&ManagedProcess> {
+        self.process.as_ref()
+    }
+
+    /// Explicitly shuts down the leased process instead of returning it to the idle queue.
+    pub async fn terminate(mut self) -> Option<ExitReport> {
+        self.tainted = true;
+        if let Some(proc) = self.process.take() {
+            self.pool.active_leases.fetch_sub(1, Ordering::AcqRel);
+            return Some(proc.shutdown().await);
+        }
+        None
+    }
+}
+
+impl Deref for ProcessLease {
+    type Target = ManagedProcess;
+
+    fn deref(&self) -> &Self::Target {
+        // `process` is always `Some` until `terminate()` or `Drop` consumes `self`.
+        match self.process.as_ref() {
+            Some(p) => p,
+            None => unreachable!("ProcessLease dereferenced after consumption"),
+        }
+    }
+}
+
+impl Drop for ProcessLease {
+    fn drop(&mut self) {
+        let Some(proc) = self.process.take() else {
+            return;
+        };
+        self.pool.active_leases.fetch_sub(1, Ordering::AcqRel);
+
+        let alive = proc.is_alive();
+        let closed = self.pool.closed.load(Ordering::Acquire);
+
+        if !alive || self.tainted {
+            // Record crash/taint failure on the circuit breaker so crash loops trip it.
+            if !alive || self.tainted {
+                self.pool.total_failures.fetch_add(1, Ordering::Relaxed);
+                if let Ok(mut cb) = self.entry.circuit_breaker.lock() {
+                    let _ = cb.record_failure(Instant::now());
+                }
+            }
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = proc.shutdown().await;
+                });
+            } else {
+                drop(proc);
+            }
+            return;
+        }
+
+        if closed || proc.mark_ready().is_err() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = proc.shutdown().await;
+                });
+            } else {
+                drop(proc);
+            }
+            return;
+        }
+
+        // Process survived its lease healthy: reset the key's circuit breaker.
+        if let Ok(mut cb) = self.entry.circuit_breaker.lock() {
+            cb.record_success();
+        }
+        if let Ok(mut queue) = self.entry.idle_queue.lock() {
+            queue.push_back(IdleInstance {
+                process: proc,
+                last_returned_at: Instant::now(),
+            });
+            self.pool.idle_instances.fetch_add(1, Ordering::AcqRel);
+        } else {
+            drop(proc);
+        }
+    }
+}
+
+fn pop_idle(entry: &PoolEntry) -> Option<IdleInstance> {
+    entry.idle_queue.lock().ok()?.pop_front()
+}
+
+async fn health_probe(proc: &ManagedProcess, timeout: Duration) -> bool {
+    let check = async { proc.is_alive() };
+    matches!(tokio::time::timeout(timeout, check).await, Ok(true))
+}
+
+async fn evict_expired_idle(inner: &PoolInner) {
+    let entries: Vec<Arc<PoolEntry>> = inner
+        .entries
+        .lock()
+        .map(|m| m.values().cloned().collect())
+        .unwrap_or_default();
+
+    let now = Instant::now();
+    let mut expired = Vec::new();
+
+    for entry in entries {
+        if let Ok(mut queue) = entry.idle_queue.lock() {
+            let mut retained = VecDeque::with_capacity(queue.len());
+            while let Some(idle) = queue.pop_front() {
+                if now.saturating_duration_since(idle.last_returned_at) >= inner.config.idle_ttl
+                    || !idle.process.is_alive()
+                {
+                    inner.idle_instances.fetch_sub(1, Ordering::AcqRel);
+                    inner.idle_evictions.fetch_add(1, Ordering::Relaxed);
+                    expired.push(idle.process);
+                } else {
+                    retained.push_back(idle);
+                }
+            }
+            *queue = retained;
+        }
+    }
+
+    for proc in expired {
+        let _ = proc.shutdown().await;
+    }
+}

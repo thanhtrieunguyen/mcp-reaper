@@ -1,0 +1,18 @@
+[package]
+name = "mcp-reaper-node"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+mcp-reaper-core = { path = "../../crates/mcp-reaper-core" }
+napi = { version = "2", default-features = false, features = ["napi8", "async", "tokio_rt"] }
+napi-derive = "2"
+serde_json = "1.0"
+tokio = { version = "1.43", features = ["sync", "rt-multi-thread", "time"] }
+
+[build-dependencies]
+napi-build = "2"

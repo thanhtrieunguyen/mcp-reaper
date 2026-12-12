@@ -1,0 +1,58 @@
+{
+  "name": "@mcp-reaper/core",
+  "version": "0.1.0",
+  "description": "Zero-leak cross-platform Stdio MCP process supervisor and connection pool",
+  "main": "index.js",
+  "types": "index.d.ts",
+  "type": "commonjs",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/thanhtrieunguyen/mcp-reaper.git",
+    "directory": "bindings/node"
+  },
+  "homepage": "https://github.com/thanhtrieunguyen/mcp-reaper",
+  "keywords": ["mcp", "stdio", "process", "supervisor", "reaper", "modelcontextprotocol"],
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "LICENSE-MIT",
+    "LICENSE-APACHE"
+  ],
+  "napi": {
+    "name": "mcp-reaper-node",
+    "packageName": "@mcp-reaper/core",
+    "triples": {
+      "defaults": false,
+      "additional": [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-unknown-linux-gnu",
+        "x86_64-unknown-linux-musl",
+        "x86_64-apple-darwin",
+        "aarch64-apple-darwin",
+        "x86_64-pc-windows-msvc"
+      ]
+    }
+  },
+  "optionalDependencies": {
+    "@mcp-reaper/core-linux-x64-gnu": "0.1.0",
+    "@mcp-reaper/core-linux-arm64-gnu": "0.1.0",
+    "@mcp-reaper/core-linux-x64-musl": "0.1.0",
+    "@mcp-reaper/core-darwin-x64": "0.1.0",
+    "@mcp-reaper/core-darwin-arm64": "0.1.0",
+    "@mcp-reaper/core-win32-x64-msvc": "0.1.0"
+  },
+  "scripts": {
+    "test": "node test/smoke.mjs",
+    "test:e2e": "node test/e2e_official_sdk.mjs",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "prepack": "node -e \"for(const f of ['LICENSE-MIT','LICENSE-APACHE']) require('fs').copyFileSync('../../'+f, f)\""
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "typescript": "^5.8.0"
+  },
+  "engines": {
+    "node": ">= 18"
+  },
+  "license": "MIT OR Apache-2.0"
+}

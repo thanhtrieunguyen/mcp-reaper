@@ -1,0 +1,225 @@
+//! High-concurrency pool checkout, idle TTL eviction, and crash-loop circuit breaker tests.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use tokio::sync::Mutex;
+
+use mcp_reaper_core::{
+    BackoffPolicy, PoolConfig, ProcessPool, ReaperError, ServerSpec, ShutdownPolicy, pid_exists,
+};
+
+#[tokio::test]
+async fn test_crash_loop_circuit_breaker() {
+    let config = PoolConfig {
+        max_instances_per_key: 2,
+        max_total_instances: 4,
+        acquire_timeout: Duration::from_secs(5),
+        probe_timeout: Duration::from_millis(100),
+        idle_ttl: Duration::from_secs(10),
+        shutdown_policy: ShutdownPolicy {
+            eof_grace: Duration::from_millis(50),
+            term_grace: Duration::from_millis(100),
+        },
+        backoff_policy: BackoffPolicy {
+            base_delay: Duration::from_millis(40),
+            max_delay: Duration::from_millis(320),
+            max_failures: 3,
+            failure_window: Duration::from_secs(30),
+            circuit_cooldown: Duration::from_secs(10),
+        },
+    };
+
+    let pool = ProcessPool::new(config).expect("create pool");
+
+    #[cfg(unix)]
+    let crash_spec = ServerSpec::new("sh").with_args(["-c", "exit 1"]);
+    #[cfg(windows)]
+    let crash_spec = ServerSpec::new("cmd").with_args(["/C", "exit 1"]);
+
+    let mut attempt_durations = Vec::new();
+
+    // 3 crash attempts should apply growing backoff delays and trip the circuit breaker.
+    for attempt in 1..=3 {
+        let start = Instant::now();
+        let lease = pool
+            .acquire(&crash_spec)
+            .await
+            .unwrap_or_else(|e| panic!("attempt {attempt} should spawn before exiting: {e}"));
+        attempt_durations.push(start.elapsed());
+
+        // Reading from the crashing binary yields ProcessExited(Some(1)).
+        let err = lease.recv_message().await.expect_err("expected crash EOF");
+        assert!(
+            matches!(err, ReaperError::ProcessExited { .. }),
+            "expected ProcessExited, got {err:?}"
+        );
+        // Wait briefly so OS marks process exited before LeaseGuard::drop records the failure.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(lease);
+    }
+
+    // Attempt 2 waited >= base_delay/2 (20ms), Attempt 3 waited >= 2*base_delay/2 (40ms).
+    assert!(
+        attempt_durations[1] >= Duration::from_millis(18),
+        "expected backoff delay on attempt 2, got {:?}",
+        attempt_durations[1]
+    );
+    assert!(
+        attempt_durations[2] >= Duration::from_millis(36),
+        "expected exponential backoff delay on attempt 3, got {:?}",
+        attempt_durations[2]
+    );
+
+    // Attempt 4 must be rejected immediately by the open circuit breaker.
+    let err = pool
+        .acquire(&crash_spec)
+        .await
+        .err()
+        .expect("expected CircuitBreakerOpen on attempt 4");
+    assert!(
+        matches!(err, ReaperError::CircuitBreakerOpen { retry_after } if !retry_after.is_zero()),
+        "expected CircuitBreakerOpen, got {err:?}"
+    );
+
+    let metrics = pool.metrics();
+    assert!(metrics.total_failures >= 3);
+    assert_eq!(metrics.circuit_breaker_rejections, 1);
+
+    let _ = pool.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn test_pool_concurrency_and_idle_eviction() {
+    let echo_script = r#"
+import sys, json
+for line in sys.stdin:
+    msg = json.loads(line)
+    resp = {"jsonrpc": "2.0", "id": msg["id"], "result": {"ok": True}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#;
+
+    #[cfg(windows)]
+    let python_cmd = "python";
+    #[cfg(not(windows))]
+    let python_cmd = "python3";
+    let spec = ServerSpec::new(python_cmd).with_args(["-u", "-c", echo_script]);
+
+    let config = PoolConfig {
+        max_instances_per_key: 4,
+        max_total_instances: 8,
+        acquire_timeout: Duration::from_secs(10),
+        probe_timeout: Duration::from_millis(200),
+        idle_ttl: Duration::from_millis(300),
+        shutdown_policy: ShutdownPolicy {
+            eof_grace: Duration::from_millis(150),
+            term_grace: Duration::from_millis(200),
+        },
+        backoff_policy: BackoffPolicy::default(),
+    };
+
+    let pool = ProcessPool::new(config).expect("create pool");
+
+    let in_use_pids = Arc::new(Mutex::new(HashSet::<u32>::new()));
+    let all_seen_pids = Arc::new(Mutex::new(HashSet::<u32>::new()));
+    let max_concurrent = Arc::new(AtomicUsize::new(0));
+    let current_concurrent = Arc::new(AtomicUsize::new(0));
+
+    let mut handles = Vec::new();
+    for task_id in 0..50u64 {
+        let pool = pool.clone();
+        let spec = spec.clone();
+        let in_use = Arc::clone(&in_use_pids);
+        let all_seen = Arc::clone(&all_seen_pids);
+        let max_c = Arc::clone(&max_concurrent);
+        let curr_c = Arc::clone(&current_concurrent);
+
+        handles.push(tokio::spawn(async move {
+            let lease = pool.acquire(&spec).await.expect("acquire lease");
+            let pid = lease.pid();
+
+            // Verify zero double-leases and concurrency cap <= 4.
+            {
+                let mut set = in_use.lock().await;
+                assert!(
+                    set.insert(pid),
+                    "DOUBLE LEASE DETECTED for PID {pid} on task {task_id}"
+                );
+            }
+            {
+                let mut seen = all_seen.lock().await;
+                seen.insert(pid);
+            }
+
+            let c = curr_c.fetch_add(1, Ordering::AcqRel) + 1;
+            max_c.fetch_max(c, Ordering::AcqRel);
+            assert!(c <= 4, "concurrency {c} exceeded max_instances_per_key=4");
+
+            // Execute a real JSON-RPC round-trip over the pooled process.
+            let req = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": task_id,
+                "method": "echo"
+            });
+            lease.send_message(&req).await.expect("send echo");
+            let resp = lease.recv_message().await.expect("recv echo");
+            assert_eq!(resp["id"], task_id);
+
+            tokio::time::sleep(Duration::from_millis(10)).await;
+
+            curr_c.fetch_sub(1, Ordering::AcqRel);
+            {
+                let mut set = in_use.lock().await;
+                set.remove(&pid);
+            }
+            drop(lease);
+        }));
+    }
+
+    for h in handles {
+        h.await.expect("worker task panicked");
+    }
+
+    let seen_pids: Vec<u32> = all_seen_pids.lock().await.iter().copied().collect();
+    assert!(
+        seen_pids.len() <= 4,
+        "expected at most 4 OS PIDs spawned, saw {}: {seen_pids:?}",
+        seen_pids.len()
+    );
+    assert!(
+        max_concurrent.load(Ordering::Acquire) <= 4,
+        "max concurrent exceeded 4"
+    );
+
+    let m = pool.metrics();
+    assert_eq!(m.active_leases, 0);
+    assert!(m.pool_hits >= 46, "expected heavy pool reuse, hits={}", m.pool_hits);
+
+    // Wait past idle_ttl (300ms) + evictor interval (~75ms) + shutdown grace.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let alive: Vec<u32> = seen_pids.iter().copied().filter(|&p| pid_exists(p)).collect();
+        if alive.is_empty() && pool.metrics().idle_instances == 0 {
+            break;
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "Idle PIDs were not evicted/reaped after idle_ttl: alive={alive:?}, metrics={:?}",
+                pool.metrics()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    assert!(
+        pool.metrics().idle_evictions >= seen_pids.len() as u64,
+        "expected idle_evictions >= {}, got {}",
+        seen_pids.len(),
+        pool.metrics().idle_evictions
+    );
+
+    let _ = pool.shutdown_all().await;
+}

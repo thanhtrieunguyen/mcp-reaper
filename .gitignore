@@ -1,0 +1,25 @@
+# Build artifacts
+target/
+node_modules/
+.venv/
+dist/
+*.whl
+*.node
+*.tar.gz
+*.tgz
+
+# Python caches
+__pycache__/
+.pytest_cache/
+*.py[cod]
+
+# Rust lockfiles for library workspace
+Cargo.lock
+
+# Generated during npm prepack
+bindings/node/LICENSE-MIT
+bindings/node/LICENSE-APACHE
+
+# OS files
+.DS_Store
+Thumbs.db
