@@ -130,8 +130,41 @@ jobs:
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
-          npx --yes @napi-rs/cli@2 create-npm-dir
-          npx --yes @napi-rs/cli@2 artifacts -d artifacts
+          node -e '
+            const fs = require("fs");
+            const path = require("path");
+            const root = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            const targets = [
+              { suffix: "linux-x64-gnu", os: ["linux"], cpu: ["x64"], libc: ["glibc"] },
+              { suffix: "linux-arm64-gnu", os: ["linux"], cpu: ["arm64"], libc: ["glibc"] },
+              { suffix: "linux-x64-musl", os: ["linux"], cpu: ["x64"], libc: ["musl"] },
+              { suffix: "darwin-x64", os: ["darwin"], cpu: ["x64"] },
+              { suffix: "darwin-arm64", os: ["darwin"], cpu: ["arm64"] },
+              { suffix: "win32-x64-msvc", os: ["win32"], cpu: ["x64"] },
+            ];
+            for (const t of targets) {
+              const dir = path.join("npm", t.suffix);
+              fs.mkdirSync(dir, { recursive: true });
+              const binary = `mcp-reaper-node.${t.suffix}.node`;
+              fs.copyFileSync(path.join("artifacts", binary), path.join(dir, binary));
+              fs.copyFileSync("../../LICENSE-MIT", path.join(dir, "LICENSE-MIT"));
+              fs.copyFileSync("../../LICENSE-APACHE", path.join(dir, "LICENSE-APACHE"));
+              const pkg = {
+                name: `@mcp-reaper/core-${t.suffix}`,
+                version: root.version,
+                description: root.description,
+                main: binary,
+                files: [binary, "LICENSE-MIT", "LICENSE-APACHE"],
+                os: t.os,
+                cpu: t.cpu,
+                ...(t.libc ? { libc: t.libc } : {}),
+                repository: root.repository,
+                homepage: root.homepage,
+                license: root.license,
+              };
+              fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify(pkg, null, 2) + "\n");
+            }
+          '
           for dir in npm/*; do
             [ -d "$dir" ] || continue
             (cd "$dir" && npm publish --provenance --access public)
@@ -226,7 +259,13 @@ jobs:
       - name: Publish mcp-reaper-core
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: cargo publish -p mcp-reaper-core
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          if curl -sf "https://crates.io/api/v1/crates/mcp-reaper-core/${VERSION}" > /dev/null; then
+            echo "mcp-reaper-core ${VERSION} is already published on crates.io; skipping."
+          else
+            cargo publish -p mcp-reaper-core
+          fi
 
   github-release:
     name: Create GitHub Release
