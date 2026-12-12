@@ -460,13 +460,173 @@ unsafe fn run_raw_watchdog(
 
         libc::close(death_r_fd);
 
+        let mut descendants = [0 as libc::pid_t; 256];
+        let desc_count = collect_procfs_descendants_raw(target_pgid, &mut descendants);
+
         libc::kill(-target_pgid, libc::SIGTERM);
+        for &pid in &descendants[..desc_count] {
+            if pid > 1 {
+                libc::kill(pid, libc::SIGTERM);
+            }
+        }
         if grace_ms > 0 {
             sleep_uninterrupted_nanosleep(grace_ms, target_pgid);
         }
         libc::kill(-target_pgid, libc::SIGKILL);
+        for &pid in &descendants[..desc_count] {
+            if pid > 1 {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
         libc::_exit(0);
     }
+}
+
+/// Async-signal-safe `/proc` descendant collector using raw syscalls and fixed stack buffers.
+unsafe fn collect_procfs_descendants_raw(
+    root_pid: libc::pid_t,
+    out: &mut [libc::pid_t; 256],
+) -> usize {
+    let dir_fd = unsafe {
+        libc::open(
+            c"/proc".as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if dir_fd < 0 {
+        return 0;
+    }
+
+    let mut pairs = [(0 as libc::pid_t, 0 as libc::pid_t); 1024];
+    let mut pair_count = 0usize;
+    let mut dirent_buf = [0u8; 4096];
+
+    loop {
+        let nread = unsafe {
+            libc::syscall(
+                libc::SYS_getdents64,
+                dir_fd,
+                dirent_buf.as_mut_ptr(),
+                dirent_buf.len(),
+            )
+        };
+        if nread <= 0 {
+            break;
+        }
+        let mut pos = 0usize;
+        let limit = nread as usize;
+        while pos + 19 <= limit {
+            let reclen = u16::from_ne_bytes([dirent_buf[pos + 16], dirent_buf[pos + 17]]) as usize;
+            if reclen == 0 || pos + reclen > limit {
+                break;
+            }
+            let name_start = pos + 19;
+            let name_slice = &dirent_buf[name_start..pos + reclen];
+            let name_len = name_slice
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(name_slice.len());
+            if let Some(pid) = parse_ascii_pid(&name_slice[..name_len]) {
+                if pair_count < pairs.len() {
+                    if let Some(ppid) = unsafe { read_ppid_raw(dir_fd, &name_slice[..name_len]) } {
+                        pairs[pair_count] = (pid, ppid);
+                        pair_count += 1;
+                    }
+                }
+            }
+            pos += reclen;
+        }
+    }
+    unsafe { libc::close(dir_fd) };
+
+    let mut queue = [0 as libc::pid_t; 256];
+    queue[0] = root_pid;
+    let mut q_head = 0usize;
+    let mut q_tail = 1usize;
+    let mut out_count = 0usize;
+
+    while q_head < q_tail {
+        let curr = queue[q_head];
+        q_head += 1;
+        for &(pid, ppid) in &pairs[..pair_count] {
+            if ppid == curr && pid > 1 {
+                let already = out[..out_count].contains(&pid);
+                if !already && out_count < out.len() {
+                    out[out_count] = pid;
+                    out_count += 1;
+                    if q_tail < queue.len() {
+                        queue[q_tail] = pid;
+                        q_tail += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    out_count
+}
+
+fn parse_ascii_pid(bytes: &[u8]) -> Option<libc::pid_t> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut val: libc::pid_t = 0;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        val = val
+            .checked_mul(10)?
+            .checked_add((b - b'0') as libc::pid_t)?;
+    }
+    if val > 0 { Some(val) } else { None }
+}
+
+unsafe fn read_ppid_raw(proc_dir_fd: libc::c_int, pid_bytes: &[u8]) -> Option<libc::pid_t> {
+    if pid_bytes.len() > 16 {
+        return None;
+    }
+    let mut rel_path = [0u8; 24];
+    let mut idx = 0usize;
+    rel_path[..pid_bytes.len()].copy_from_slice(pid_bytes);
+    idx += pid_bytes.len();
+    rel_path[idx..idx + 6].copy_from_slice(b"/stat\0");
+
+    let fd = unsafe {
+        libc::openat(
+            proc_dir_fd,
+            rel_path.as_ptr().cast::<libc::c_char>(),
+            libc::O_RDONLY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return None;
+    }
+    let mut buf = [0u8; 512];
+    let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast::<libc::c_void>(), buf.len()) };
+    unsafe { libc::close(fd) };
+    if n <= 0 {
+        return None;
+    }
+    let slice = &buf[..n as usize];
+    let rparen = slice.iter().rposition(|&b| b == b')')?;
+    let mut i = rparen + 1;
+    while i < slice.len() && slice[i] == b' ' {
+        i += 1;
+    }
+    // Skip state char
+    if i >= slice.len() {
+        return None;
+    }
+    i += 1;
+    while i < slice.len() && slice[i] == b' ' {
+        i += 1;
+    }
+    let start = i;
+    while i < slice.len() && slice[i].is_ascii_digit() {
+        i += 1;
+    }
+    parse_ascii_pid(&slice[start..i])
 }
 
 /// Closes all file descriptors except `keep_fd`, preferring Linux >= 5.9 `close_range`

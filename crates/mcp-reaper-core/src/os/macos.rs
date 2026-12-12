@@ -372,13 +372,92 @@ unsafe fn run_raw_watchdog(
 
         libc::close(death_r_fd);
 
+        let mut descendants = [0 as libc::pid_t; 256];
+        let desc_count = collect_libproc_descendants_raw(target_pgid, &mut descendants);
+
         libc::kill(-target_pgid, libc::SIGTERM);
+        for &pid in &descendants[..desc_count] {
+            if pid > 1 {
+                libc::kill(pid, libc::SIGTERM);
+            }
+        }
         if grace_ms > 0 {
             sleep_uninterrupted_nanosleep(grace_ms, target_pgid);
         }
         libc::kill(-target_pgid, libc::SIGKILL);
+        for &pid in &descendants[..desc_count] {
+            if pid > 1 {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
         libc::_exit(0);
     }
+}
+
+/// Async-signal-safe `libproc` descendant collector using fixed stack buffers.
+unsafe fn collect_libproc_descendants_raw(
+    root_pid: libc::pid_t,
+    out: &mut [libc::pid_t; 256],
+) -> usize {
+    let mut pids = [0 as libc::pid_t; 1024];
+    let buf_size = std::mem::size_of_val(&pids) as libc::c_int;
+    let filled_bytes =
+        unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast::<libc::c_void>(), buf_size) };
+    if filled_bytes <= 0 {
+        return 0;
+    }
+    let filled_count =
+        ((filled_bytes as usize) / std::mem::size_of::<libc::pid_t>()).min(pids.len());
+
+    let mut pairs = [(0 as libc::pid_t, 0 as libc::pid_t); 1024];
+    let mut pair_count = 0usize;
+    let info_size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+
+    for &pid in &pids[..filled_count] {
+        if pid <= 1 || pair_count >= pairs.len() {
+            continue;
+        }
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                (&mut info as *mut libc::proc_bsdinfo).cast::<libc::c_void>(),
+                info_size,
+            )
+        };
+        if rc == info_size {
+            pairs[pair_count] = (pid, info.pbi_ppid as libc::pid_t);
+            pair_count += 1;
+        }
+    }
+
+    let mut queue = [0 as libc::pid_t; 256];
+    queue[0] = root_pid;
+    let mut q_head = 0usize;
+    let mut q_tail = 1usize;
+    let mut out_count = 0usize;
+
+    while q_head < q_tail {
+        let curr = queue[q_head];
+        q_head += 1;
+        for &(pid, ppid) in &pairs[..pair_count] {
+            if ppid == curr && pid > 1 {
+                let already = out[..out_count].contains(&pid);
+                if !already && out_count < out.len() {
+                    out[out_count] = pid;
+                    out_count += 1;
+                    if q_tail < queue.len() {
+                        queue[q_tail] = pid;
+                        q_tail += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    out_count
 }
 
 /// Sleeps up to `grace_ms` via async-signal-safe `nanosleep`, retrying on `EINTR`
