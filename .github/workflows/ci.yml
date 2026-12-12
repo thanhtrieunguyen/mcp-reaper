@@ -78,7 +78,7 @@ jobs:
 
       - name: Install Node.js devDependencies
         working-directory: bindings/node
-        run: npm ci
+        run: npm install --omit=optional --no-save
 
       - name: TypeScript compatibility check
         working-directory: bindings/node
