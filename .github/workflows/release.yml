@@ -168,7 +168,7 @@ jobs:
           publish_if_missing() {
             local dir="$1"
             local spec
-            spec=$(node -e 'const p = require(process.argv[1]); console.log(`${p.name}@${p.version}`);' "${dir}/package.json")
+            spec=$(node -e 'const p = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); console.log(`${p.name}@${p.version}`);' "${dir}/package.json")
             if npm view "$spec" version >/dev/null 2>&1; then
               echo "${spec} is already published on npm; skipping."
             else
