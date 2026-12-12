@@ -2,8 +2,16 @@ import asyncio
 import json
 import os
 import sys
+import tempfile
+from pathlib import Path
 
-from mcp_reaper import ProcessPool, ServerSpec, ShutdownPolicy, supervised_stdio_client
+from mcp_reaper import (
+    ProcessPool,
+    ServerSpec,
+    ShutdownPolicy,
+    load_mcp_servers_config,
+    supervised_stdio_client,
+)
 
 ECHO_SCRIPT = """
 import sys, json
@@ -57,6 +65,29 @@ async def main() -> None:
         raw = await asyncio.to_thread(lease.recv_line)
         assert raw is not None
         assert json.loads(raw)["id"] == 11
+
+    with tempfile.NamedTemporaryFile(
+        mode="w", suffix=".json", encoding="utf-8", delete=False
+    ) as tmp:
+        json.dump(
+            {
+                "mcpServers": {
+                    "echo": {"command": sys.executable, "args": ["-u", "-c", ECHO_SCRIPT]},
+                    "skipped": {"command": sys.executable, "disabled": True},
+                }
+            },
+            tmp,
+        )
+        cfg_path = Path(tmp.name)
+    try:
+        parsed = load_mcp_servers_config(cfg_path)
+        assert list(parsed.keys()) == ["echo"]
+        report = await pool.prewarm_from_config(cfg_path, max_concurrency=2)
+        assert report.warmed == ["echo"]
+        assert report.failed == {}
+    finally:
+        cfg_path.unlink(missing_ok=True)
+
     await pool.shutdown_all()
 
     print("Python mcp_reaper smoke test PASSED")

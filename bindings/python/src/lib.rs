@@ -12,7 +12,7 @@ use pyo3::prelude::*;
 
 use mcp_reaper_core::{
     BackoffPolicy, ManagedProcess, PoolConfig, ProcessLease, ProcessPool, ReaperError, ServerSpec,
-    ShutdownPolicy, StdoutNoisePolicy,
+    ShutdownPolicy, StdoutNoisePolicy, parse_mcp_servers_json,
 };
 
 static TOKIO_RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
@@ -240,6 +240,21 @@ impl NativeProcessPool {
         out
     }
 
+    #[pyo3(signature = (config_path, max_concurrency=4))]
+    fn prewarm_from_file(
+        &self,
+        py: Python<'_>,
+        config_path: String,
+        max_concurrency: usize,
+    ) -> PyResult<(Vec<String>, HashMap<String, String>)> {
+        let rt = runtime()?;
+        let pool = self.inner.clone();
+        let report = py
+            .allow_threads(|| rt.block_on(pool.prewarm_from_file(config_path, max_concurrency)))
+            .map_err(to_py_err)?;
+        Ok((report.warmed, report.failed.into_iter().collect()))
+    }
+
     fn shutdown_all(&self, py: Python<'_>) -> PyResult<usize> {
         let rt = runtime()?;
         let pool = self.inner.clone();
@@ -317,10 +332,32 @@ impl NativeProcessLease {
     }
 }
 
+#[pyfunction]
+fn parse_mcp_servers_config(
+    raw_json: &str,
+) -> PyResult<HashMap<String, (String, Vec<String>, HashMap<String, String>, Option<String>)>> {
+    let parsed = parse_mcp_servers_json(raw_json).map_err(to_py_err)?;
+    Ok(parsed
+        .into_iter()
+        .map(|(name, spec)| {
+            (
+                name,
+                (
+                    spec.command,
+                    spec.args,
+                    spec.env.into_iter().collect(),
+                    spec.cwd.map(|p| p.to_string_lossy().into_owned()),
+                ),
+            )
+        })
+        .collect())
+}
+
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<NativeManagedProcess>()?;
     m.add_class::<NativeProcessPool>()?;
     m.add_class::<NativeProcessLease>()?;
+    m.add_function(wrap_pyfunction!(parse_mcp_servers_config, m)?)?;
     Ok(())
 }

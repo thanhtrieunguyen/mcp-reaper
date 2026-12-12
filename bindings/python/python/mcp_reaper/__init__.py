@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
+from pathlib import Path
+from typing import Any, AsyncIterator, Dict, List, Optional, Tuple, Union
 
 from mcp_reaper._native import (
     NativeManagedProcess,
     NativeProcessLease,
     NativeProcessPool,
+    parse_mcp_servers_config as _native_parse_mcp_servers_config,
 )
 
 
@@ -31,6 +34,27 @@ class ServerSpec:
     max_frame_bytes: int = 16 * 1024 * 1024
     stderr_buffer_bytes: int = 64 * 1024
     noise_policy: str = "log_and_drop"
+
+
+@dataclass
+class PrewarmReport:
+    warmed: List[str] = field(default_factory=list)
+    failed: Dict[str, str] = field(default_factory=dict)
+
+
+def parse_mcp_servers_config(raw_json: str) -> Dict[str, ServerSpec]:
+    """Parse a `claude_desktop_config.json` / `mcp.json` payload into `ServerSpec` objects."""
+    raw = _native_parse_mcp_servers_config(raw_json)
+    return {
+        name: ServerSpec(command=cmd, args=args, env=env, cwd=cwd)
+        for name, (cmd, args, env, cwd) in raw.items()
+    }
+
+
+def load_mcp_servers_config(path: Union[str, os.PathLike[str]]) -> Dict[str, ServerSpec]:
+    """Load and parse a `claude_desktop_config.json` / `mcp.json` file from disk."""
+    raw_json = Path(path).read_text(encoding="utf-8")
+    return parse_mcp_servers_config(raw_json)
 
 
 class SupervisedReadStream:
@@ -208,15 +232,52 @@ class ProcessPool:
     def metrics(self) -> Dict[str, int]:
         return dict(self._native.metrics())
 
+    async def prewarm(
+        self,
+        servers: Dict[str, ServerSpec],
+        max_concurrency: int = 4,
+    ) -> PrewarmReport:
+        if max_concurrency <= 0:
+            raise ValueError("max_concurrency must be > 0")
+        sem = asyncio.Semaphore(max_concurrency)
+        warmed: List[str] = []
+        failed: Dict[str, str] = {}
+
+        async def _warm_one(name: str, spec: ServerSpec) -> None:
+            async with sem:
+                try:
+                    async with self.lease(spec):
+                        pass
+                    warmed.append(name)
+                except Exception as exc:  # noqa: BLE001
+                    failed[name] = str(exc)
+
+        await asyncio.gather(*(_warm_one(name, spec) for name, spec in servers.items()))
+        warmed.sort()
+        return PrewarmReport(warmed=warmed, failed=failed)
+
+    async def prewarm_from_config(
+        self,
+        path: Union[str, os.PathLike[str]],
+        max_concurrency: int = 4,
+    ) -> PrewarmReport:
+        warmed, failed = await asyncio.to_thread(
+            self._native.prewarm_from_file, os.fspath(path), max_concurrency
+        )
+        return PrewarmReport(warmed=warmed, failed=failed)
+
     async def shutdown_all(self) -> int:
         return await asyncio.to_thread(self._native.shutdown_all)
 
 
 __all__ = [
+    "PrewarmReport",
     "ServerSpec",
     "ShutdownPolicy",
     "SupervisedReadStream",
     "SupervisedWriteStream",
     "ProcessPool",
+    "load_mcp_servers_config",
+    "parse_mcp_servers_config",
     "supervised_stdio_client",
 ]
