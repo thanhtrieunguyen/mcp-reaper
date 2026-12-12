@@ -67,9 +67,23 @@ export class NativeProcessLease {
   release(): Promise<void>;
 }
 
+export interface PrewarmReport {
+  warmed: string[];
+  failed: Record<string, string>;
+}
+
 export class ProcessPool {
   constructor(config?: PoolConfig);
   acquire(spec: SupervisedStdioTransportOptions): Promise<NativeProcessLease>;
   metrics(): PoolMetricsSnapshot;
+  prewarm(
+    specs: Record<string, SupervisedStdioTransportOptions>,
+    maxConcurrency?: number
+  ): Promise<PrewarmReport>;
+  prewarmFromConfig(configPath: string, maxConcurrency?: number): Promise<PrewarmReport>;
   shutdownAll(): Promise<number>;
 }
+
+export function loadMcpServersConfig(
+  configPath: string
+): Record<string, SupervisedStdioTransportOptions>;

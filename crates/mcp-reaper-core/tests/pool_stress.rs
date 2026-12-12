@@ -231,3 +231,73 @@ for line in sys.stdin:
 
     let _ = pool.shutdown_all().await;
 }
+
+#[tokio::test]
+async fn test_prewarm_from_mcp_config_bounded_concurrency() {
+    #[cfg(windows)]
+    let python_cmd = "python";
+    #[cfg(not(windows))]
+    let python_cmd = "python3";
+
+    let cfg_path = std::env::temp_dir().join(format!(
+        "mcp_reaper_prewarm_{}_{}.json",
+        std::process::id(),
+        rand::random::<u32>()
+    ));
+    let payload = serde_json::json!({
+        "mcpServers": {
+            "alpha": {
+                "command": python_cmd,
+                "args": ["-u", "-c", "import sys\nfor l in sys.stdin: pass"],
+                "env": { "MCP_SERVER": "alpha" }
+            },
+            "beta": {
+                "command": python_cmd,
+                "args": ["-u", "-c", "import sys\nfor l in sys.stdin: pass"],
+                "env": { "MCP_SERVER": "beta" }
+            },
+            "disabled-one": {
+                "command": python_cmd,
+                "args": ["-c", "pass"],
+                "disabled": true
+            },
+            "remote-one": {
+                "type": "sse",
+                "url": "https://example.com/sse"
+            },
+            "broken": {
+                "command": "nonexistent_mcp_reaper_test_binary_xyz_999"
+            }
+        }
+    });
+    std::fs::write(&cfg_path, payload.to_string()).expect("write temp mcp.json");
+
+    let pool = ProcessPool::new(PoolConfig {
+        max_instances_per_key: 2,
+        max_total_instances: 8,
+        idle_ttl: Duration::from_secs(10),
+        ..PoolConfig::default()
+    })
+    .expect("create pool");
+
+    let report = pool
+        .prewarm_from_file(&cfg_path, 2)
+        .await
+        .expect("prewarm should execute");
+    let _ = std::fs::remove_file(&cfg_path);
+
+    assert_eq!(report.warmed, vec!["alpha".to_string(), "beta".to_string()]);
+    assert!(report.failed.contains_key("broken"));
+    assert_eq!(report.failed.len(), 1);
+    assert_eq!(pool.metrics().idle_instances, 2);
+
+    let specs = mcp_reaper_core::parse_mcp_servers_json(&payload.to_string()).expect("parse json");
+    let lease = pool
+        .acquire(specs.get("alpha").expect("alpha spec"))
+        .await
+        .expect("acquire prewarmed server");
+    drop(lease);
+    assert!(pool.metrics().pool_hits >= 1);
+
+    let _ = pool.shutdown_all().await;
+}

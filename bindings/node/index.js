@@ -174,12 +174,25 @@ class ProcessPool {
     return this._native.metrics();
   }
 
+  prewarm(specs, maxConcurrency) {
+    return this._native.prewarm(specs, maxConcurrency);
+  }
+
+  prewarmFromConfig(configPath, maxConcurrency) {
+    return this._native.prewarmFromFile(configPath, maxConcurrency);
+  }
+
   shutdownAll() {
     return this._native.shutdownAll();
   }
 }
 
+function loadMcpServersConfig(configPath) {
+  return native.loadMcpServersConfig(configPath);
+}
+
 module.exports = {
   SupervisedStdioTransport,
   ProcessPool,
+  loadMcpServersConfig,
 };

@@ -7,6 +7,7 @@ pub mod config;
 pub mod error;
 pub mod framing;
 pub mod fsm;
+pub mod mcp_config;
 pub mod os;
 pub mod pool;
 pub mod supervisor;
@@ -18,9 +19,12 @@ pub use config::{
 pub use error::{ReaperError, Result};
 pub use framing::{StderrRingBuffer, validate_json_rpc_frame};
 pub use fsm::{ProcessState, StateMachine};
+pub use mcp_config::{
+    McpJsonServerEntry, McpServersFile, load_mcp_servers_file, parse_mcp_servers_json,
+};
 pub use os::{
     ChildStdio, ExitReport, ExitStatusInfo, OsProcessBackend, OsProcessHandle, SpawnedProcess,
     default_backend, pid_exists, teardown_tree,
 };
-pub use pool::{PoolMetricsSnapshot, ProcessLease, ProcessPool, ShutdownSummary};
+pub use pool::{PoolMetricsSnapshot, PrewarmReport, ProcessLease, ProcessPool, ShutdownSummary};
 pub use supervisor::{CircuitBreaker, ManagedProcess};

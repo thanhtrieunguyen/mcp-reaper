@@ -12,7 +12,7 @@ use napi_derive::napi;
 
 use mcp_reaper_core::{
     BackoffPolicy, ManagedProcess, PoolConfig, ProcessLease, ProcessPool, ReaperError, ServerSpec,
-    ShutdownPolicy, StdoutNoisePolicy,
+    ShutdownPolicy, StdoutNoisePolicy, load_mcp_servers_file,
 };
 
 /// JavaScript-facing shutdown escalation policy.
@@ -57,6 +57,13 @@ pub struct JsPoolMetrics {
     pub idle_evictions: f64,
     pub total_failures: f64,
     pub circuit_breaker_rejections: f64,
+}
+
+/// JavaScript-facing outcome of pre-warming named MCP servers.
+#[napi(object)]
+pub struct JsPrewarmReport {
+    pub warmed: Vec<String>,
+    pub failed: HashMap<String, String>,
 }
 
 fn to_napi_err(err: ReaperError) -> Error {
@@ -109,6 +116,32 @@ fn convert_spec(spec: JsServerSpec) -> Result<ServerSpec> {
         };
     }
     Ok(out)
+}
+
+fn spec_to_js(spec: ServerSpec) -> JsServerSpec {
+    JsServerSpec {
+        command: spec.command,
+        args: Some(spec.args),
+        env: Some(spec.env.into_iter().collect()),
+        inherit_env: Some(spec.inherit_env),
+        cwd: spec.cwd.map(|p| p.to_string_lossy().into_owned()),
+        max_frame_bytes: Some(spec.max_frame_bytes as u32),
+        stderr_buffer_bytes: Some(spec.stderr_buffer_bytes as u32),
+        noise_policy: Some(match spec.noise_policy {
+            StdoutNoisePolicy::Strict => "strict".to_string(),
+            StdoutNoisePolicy::LogAndDrop => "log-and-drop".to_string(),
+        }),
+    }
+}
+
+/// Parses a `claude_desktop_config.json` / `mcp.json` file into server specs.
+#[napi]
+pub fn load_mcp_servers_config(config_path: String) -> Result<HashMap<String, JsServerSpec>> {
+    let parsed = load_mcp_servers_file(config_path).map_err(to_napi_err)?;
+    Ok(parsed
+        .into_iter()
+        .map(|(k, v)| (k, spec_to_js(v)))
+        .collect())
 }
 
 /// Native handle to a supervised MCP stdio child process.
@@ -238,6 +271,44 @@ impl NativeProcessPool {
             total_failures: m.total_failures as f64,
             circuit_breaker_rejections: m.circuit_breaker_rejections as f64,
         }
+    }
+
+    #[napi]
+    pub async fn prewarm(
+        &self,
+        specs: HashMap<String, JsServerSpec>,
+        max_concurrency: Option<u32>,
+    ) -> Result<JsPrewarmReport> {
+        let mut rust_specs = Vec::with_capacity(specs.len());
+        for (name, spec) in specs {
+            rust_specs.push((name, convert_spec(spec)?));
+        }
+        let report = self
+            .inner
+            .prewarm(rust_specs, max_concurrency.unwrap_or(4) as usize)
+            .await
+            .map_err(to_napi_err)?;
+        Ok(JsPrewarmReport {
+            warmed: report.warmed,
+            failed: report.failed.into_iter().collect(),
+        })
+    }
+
+    #[napi]
+    pub async fn prewarm_from_file(
+        &self,
+        config_path: String,
+        max_concurrency: Option<u32>,
+    ) -> Result<JsPrewarmReport> {
+        let report = self
+            .inner
+            .prewarm_from_file(config_path, max_concurrency.unwrap_or(4) as usize)
+            .await
+            .map_err(to_napi_err)?;
+        Ok(JsPrewarmReport {
+            warmed: report.warmed,
+            failed: report.failed.into_iter().collect(),
+        })
     }
 
     #[napi]

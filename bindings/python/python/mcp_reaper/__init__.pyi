@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import os
 from contextlib import AbstractAsyncContextManager
-from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
+from typing import Any, AsyncIterator, Dict, List, Optional, Tuple, Union
 
 class ShutdownPolicy:
     eof_grace_ms: int
@@ -47,6 +48,19 @@ class SupervisedWriteStream:
     async def __aenter__(self) -> SupervisedWriteStream: ...
     async def __aexit__(self, *args: Any) -> None: ...
 
+class PrewarmReport:
+    warmed: List[str]
+    failed: Dict[str, str]
+    def __init__(
+        self,
+        warmed: List[str] = ...,
+        failed: Dict[str, str] = ...,
+    ) -> None: ...
+
+def parse_mcp_servers_config(raw_json: str) -> Dict[str, ServerSpec]: ...
+
+def load_mcp_servers_config(path: Union[str, os.PathLike[str]]) -> Dict[str, ServerSpec]: ...
+
 def supervised_stdio_client(
     spec: ServerSpec,
     shutdown_policy: Optional[ShutdownPolicy] = None,
@@ -64,4 +78,14 @@ class ProcessPool:
     ) -> None: ...
     def lease(self, spec: ServerSpec) -> AbstractAsyncContextManager[Any]: ...
     def metrics(self) -> Dict[str, int]: ...
+    async def prewarm(
+        self,
+        servers: Dict[str, ServerSpec],
+        max_concurrency: int = 4,
+    ) -> PrewarmReport: ...
+    async def prewarm_from_config(
+        self,
+        path: Union[str, os.PathLike[str]],
+        max_concurrency: int = 4,
+    ) -> PrewarmReport: ...
     async def shutdown_all(self) -> int: ...

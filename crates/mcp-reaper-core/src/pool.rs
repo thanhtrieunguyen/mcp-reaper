@@ -1,17 +1,19 @@
 //! Keyed MCP process pool with RAII `ProcessLease` guards, semaphore concurrency
 //! bounds, idle TTL eviction, circuit breaker protection, and live metrics.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ops::Deref;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 
 use crate::config::{PoolConfig, ServerSpec};
 use crate::error::{ReaperError, Result};
+use crate::mcp_config::load_mcp_servers_file;
 use crate::os::{ExitReport, OsProcessBackend, default_backend};
 use crate::supervisor::{CircuitBreaker, ManagedProcess};
 
@@ -24,6 +26,15 @@ pub struct ShutdownSummary {
     pub graceful_exits: usize,
     /// Number of processes that required hard force-kill.
     pub force_killed: usize,
+}
+
+/// Outcome of pre-warming named MCP server definitions into a `ProcessPool`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PrewarmReport {
+    /// Server names whose initial process spawned cleanly and moved into the idle queue.
+    pub warmed: Vec<String>,
+    /// Server names that failed to pre-warm paired with their error messages.
+    pub failed: BTreeMap<String, String>,
 }
 
 /// Point-in-time metrics snapshot for observability and telemetry.
@@ -335,6 +346,78 @@ impl ProcessPool {
             }
         }
         summary
+    }
+
+    /// Pre-warms named MCP servers with bounded startup concurrency (`max_concurrency`).
+    ///
+    /// Each successfully spawned lease is immediately returned to the pool's idle queue so
+    /// subsequent `acquire()` calls hit a warm process. Per-server startup errors are captured
+    /// in `PrewarmReport::failed` rather than aborting sibling servers.
+    pub async fn prewarm<I, S>(&self, specs: I, max_concurrency: usize) -> Result<PrewarmReport>
+    where
+        I: IntoIterator<Item = (S, ServerSpec)>,
+        S: Into<String>,
+    {
+        if max_concurrency == 0 {
+            return Err(ReaperError::InvalidConfig(
+                "prewarm max_concurrency must be > 0".to_string(),
+            ));
+        }
+        if self.inner.closed.load(Ordering::Acquire) {
+            return Err(ReaperError::PoolClosed);
+        }
+
+        let sem = Arc::new(Semaphore::new(max_concurrency));
+        let mut join_set = JoinSet::new();
+
+        for (name, spec) in specs {
+            let name = name.into();
+            let pool = self.clone();
+            let sem = Arc::clone(&sem);
+            join_set.spawn(async move {
+                let _permit = sem
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| ReaperError::InternalChannelClosed("prewarm semaphore"));
+                match _permit {
+                    Ok(_guard) => match pool.acquire(&spec).await {
+                        Ok(lease) => {
+                            drop(lease);
+                            (name, Ok(()))
+                        }
+                        Err(err) => (name, Err(err.to_string())),
+                    },
+                    Err(err) => (name, Err(err.to_string())),
+                }
+            });
+        }
+
+        let mut report = PrewarmReport::default();
+        while let Some(res) = join_set.join_next().await {
+            match res {
+                Ok((name, Ok(()))) => report.warmed.push(name),
+                Ok((name, Err(err))) => {
+                    report.failed.insert(name, err);
+                }
+                Err(join_err) => {
+                    report
+                        .failed
+                        .insert("<task>".to_string(), join_err.to_string());
+                }
+            }
+        }
+        report.warmed.sort();
+        Ok(report)
+    }
+
+    /// Loads `claude_desktop_config.json` / `mcp.json` and pre-warms its stdio servers.
+    pub async fn prewarm_from_file(
+        &self,
+        path: impl AsRef<Path>,
+        max_concurrency: usize,
+    ) -> Result<PrewarmReport> {
+        let specs = load_mcp_servers_file(path)?;
+        self.prewarm(specs, max_concurrency).await
     }
 
     /// Returns a point-in-time snapshot of pool metrics.

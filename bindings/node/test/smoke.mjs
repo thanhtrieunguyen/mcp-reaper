@@ -1,5 +1,12 @@
 import assert from "node:assert/strict";
-import { SupervisedStdioTransport, ProcessPool } from "../index.js";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import {
+  SupervisedStdioTransport,
+  ProcessPool,
+  loadMcpServersConfig,
+} from "../index.js";
 
 const PYTHON_CMD = process.platform === "win32" ? "python" : "python3";
 
@@ -70,6 +77,27 @@ async function main() {
   const reply = JSON.parse(await lease.recvLine());
   assert.equal(reply.id, 99);
   await lease.release();
+
+  const tmpCfg = path.join(os.tmpdir(), `mcp-reaper-node-${process.pid}.json`);
+  fs.writeFileSync(
+    tmpCfg,
+    JSON.stringify({
+      mcpServers: {
+        echo: { command: PYTHON_CMD, args: ["-u", "-c", echoScript] },
+        off: { command: PYTHON_CMD, args: ["-c", "pass"], disabled: true },
+      },
+    })
+  );
+  try {
+    const parsed = loadMcpServersConfig(tmpCfg);
+    assert.deepEqual(Object.keys(parsed), ["echo"]);
+    const report = await pool.prewarmFromConfig(tmpCfg, 2);
+    assert.deepEqual(report.warmed, ["echo"]);
+    assert.deepEqual(report.failed, {});
+  } finally {
+    fs.rmSync(tmpCfg, { force: true });
+  }
+
   await pool.shutdownAll();
 
   console.log("Node.js @mcp-reaper/core smoke test PASSED");
