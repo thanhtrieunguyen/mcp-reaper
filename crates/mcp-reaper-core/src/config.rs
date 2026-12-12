@@ -124,7 +124,7 @@ impl ServerSpec {
         self
     }
 
-    /// Computes a deterministic SHA-256 canonical pool key from `(command, args, sorted_env, inherit_env, cwd)`.
+    /// Computes a deterministic SHA-256 key for all process and framing settings.
     #[must_use]
     pub fn canonical_hash(&self) -> [u8; 32] {
         let mut hasher = Sha256::new();
@@ -158,6 +158,13 @@ impl ServerSpec {
                 hasher.update([0u8]);
             }
         }
+
+        hasher.update((self.max_frame_bytes as u64).to_le_bytes());
+        hasher.update((self.stderr_buffer_bytes as u64).to_le_bytes());
+        hasher.update([match self.noise_policy {
+            StdoutNoisePolicy::Strict => 0,
+            StdoutNoisePolicy::LogAndDrop => 1,
+        }]);
 
         let digest = hasher.finalize();
         let mut out = [0u8; 32];

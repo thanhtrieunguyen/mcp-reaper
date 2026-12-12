@@ -78,6 +78,8 @@ class SupervisedStdioTransport {
     this._proc = null;
     this._closed = false;
     this._pumpPromise = null;
+    this._startPromise = null;
+    this._closePromise = null;
     this.onmessage = undefined;
     this.onerror = undefined;
     this.onclose = undefined;
@@ -92,7 +94,7 @@ class SupervisedStdioTransport {
   }
 
   async start() {
-    if (this._proc) {
+    if (this._proc || this._startPromise || this._closed) {
       throw new Error("SupervisedStdioTransport already started");
     }
     const spec = {
@@ -105,11 +107,19 @@ class SupervisedStdioTransport {
       stderrBufferBytes: this._options.stderrBufferBytes,
       noisePolicy: this._options.noisePolicy,
     };
-    this._proc = await native.NativeManagedProcess.spawn(
+    this._startPromise = native.NativeManagedProcess.spawn(
       spec,
       this._options.shutdownPolicy
     );
-    this._pumpPromise = this._readLoop();
+    try {
+      this._proc = await this._startPromise;
+    } catch (err) {
+      this._startPromise = null;
+      throw err;
+    }
+    if (!this._closed) {
+      this._pumpPromise = this._readLoop();
+    }
   }
 
   async _readLoop() {
@@ -130,10 +140,7 @@ class SupervisedStdioTransport {
       }
     } finally {
       if (!this._closed) {
-        this._closed = true;
-        if (typeof this.onclose === "function") {
-          this.onclose();
-        }
+        await this.close();
       }
     }
   }
@@ -148,16 +155,16 @@ class SupervisedStdioTransport {
   }
 
   async close() {
-    if (this._closed) {
-      return;
-    }
+    if (this._closePromise) return this._closePromise;
     this._closed = true;
-    if (this._proc) {
-      await this._proc.shutdown();
-    }
-    if (typeof this.onclose === "function") {
-      this.onclose();
-    }
+    this._closePromise = Promise.resolve().then(async () => {
+      if (this._startPromise) {
+        try { await this._startPromise; } catch { /* spawn failure is reported by start */ }
+      }
+      if (this._proc) await this._proc.shutdown();
+      if (typeof this.onclose === "function") this.onclose();
+    });
+    return this._closePromise;
   }
 }
 

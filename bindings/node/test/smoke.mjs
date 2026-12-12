@@ -10,6 +10,18 @@ import {
 
 const PYTHON_CMD = process.platform === "win32" ? "python" : "python3";
 
+async function withTimeout(promise, ms = 3000) {
+  let timer;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("timed out")), ms); }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 const echoScript = `
 import sys, json
 sys.stdout.write("Server ready (noise)\\n")
@@ -30,6 +42,16 @@ async function main() {
     noisePolicy: "log-and-drop",
     shutdownPolicy: { eofGraceMs: 200, termGraceMs: 300 },
   });
+
+  const unstarted = new SupervisedStdioTransport({ command: PYTHON_CMD });
+  let closeCalls = 0;
+  let nestedClose;
+  unstarted.onclose = () => {
+    if (++closeCalls === 1) nestedClose = unstarted.close();
+  };
+  await unstarted.close();
+  await nestedClose;
+  assert.equal(closeCalls, 1);
 
   const received = [];
   let closed = false;
@@ -77,6 +99,44 @@ async function main() {
   const reply = JSON.parse(await lease.recvLine());
   assert.equal(reply.id, 99);
   await lease.release();
+
+  // A pending read must not prevent a concurrent request from being sent.
+  const concurrent = await pool.acquire({ command: PYTHON_CMD, args: ["-u", "-c", echoScript] });
+  const pendingReply = concurrent.recvLine();
+  await new Promise((r) => setTimeout(r, 30));
+  await withTimeout(concurrent.sendLine(JSON.stringify({ jsonrpc: "2.0", id: 100, method: "ping" })));
+  assert.equal(JSON.parse(await withTimeout(pendingReply)).id, 100);
+  const pendingRead = concurrent.recvLine();
+  await new Promise((r) => setTimeout(r, 30));
+  const cancelledRead = assert.rejects(pendingRead);
+  await withTimeout(concurrent.release());
+  await withTimeout(cancelledRead);
+
+  if (process.platform !== "win32") {
+    const closesStdout = new SupervisedStdioTransport({
+      command: PYTHON_CMD,
+      args: ["-u", "-c", "import os,time; os.close(1); time.sleep(60)"],
+      shutdownPolicy: { eofGraceMs: 20, termGraceMs: 20 },
+    });
+    let onclose;
+    const closed = new Promise((resolve) => { onclose = resolve; });
+    closesStdout.onclose = onclose;
+    await closesStdout.start();
+    const closingPid = closesStdout.pid;
+    await withTimeout(closed);
+    await withTimeout(closesStdout.close());
+    assert.throws(() => process.kill(closingPid, 0), `PID ${closingPid} survived closed stdout`);
+  }
+
+  // Closing while spawn is pending must wait for and tear down the new process.
+  const racingTransport = new SupervisedStdioTransport({
+    command: PYTHON_CMD,
+    args: ["-u", "-c", echoScript],
+    shutdownPolicy: { eofGraceMs: 20, termGraceMs: 20 },
+  });
+  const starting = racingTransport.start();
+  await withTimeout(Promise.all([starting, racingTransport.close()]));
+  assert.throws(() => process.kill(racingTransport.pid, 0), "spawned PID survived concurrent close");
 
   const tmpCfg = path.join(os.tmpdir(), `mcp-reaper-node-${process.pid}.json`);
   fs.writeFileSync(

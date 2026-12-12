@@ -11,8 +11,8 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 
 use mcp_reaper_core::{
-    BackoffPolicy, ManagedProcess, PoolConfig, ProcessLease, ProcessPool, ReaperError, ServerSpec,
-    ShutdownPolicy, StdoutNoisePolicy, parse_mcp_servers_json,
+    BackoffPolicy, ManagedProcess, PoolConfig, ProcessPool, ReaperError, ServerSpec,
+    SharedProcessLease, ShutdownPolicy, StdoutNoisePolicy, parse_mcp_servers_json,
 };
 
 static TOKIO_RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
@@ -220,7 +220,7 @@ impl NativeProcessPool {
             .allow_threads(|| rt.block_on(pool.acquire(&spec)))
             .map_err(to_py_err)?;
         Ok(NativeProcessLease {
-            lease: Arc::new(tokio::sync::Mutex::new(Some(lease))),
+            lease: Arc::new(SharedProcessLease::new(lease)),
         })
     }
 
@@ -266,7 +266,7 @@ impl NativeProcessPool {
 /// Native RAII lease handle returned by `NativeProcessPool.acquire()`.
 #[pyclass]
 pub struct NativeProcessLease {
-    lease: Arc<tokio::sync::Mutex<Option<ProcessLease>>>,
+    lease: Arc<SharedProcessLease>,
 }
 
 #[pymethods]
@@ -274,28 +274,14 @@ impl NativeProcessLease {
     fn pid(&self, py: Python<'_>) -> PyResult<u32> {
         let rt = runtime()?;
         let lease = Arc::clone(&self.lease);
-        py.allow_threads(|| {
-            rt.block_on(async move {
-                let guard = lease.lock().await;
-                guard
-                    .as_ref()
-                    .map(|l| l.pid())
-                    .ok_or_else(|| PyRuntimeError::new_err("lease already released"))
-            })
-        })
+        py.allow_threads(|| rt.block_on(async move { lease.pid().await.map_err(to_py_err) }))
     }
 
     fn send_line(&self, py: Python<'_>, line: String) -> PyResult<()> {
         let rt = runtime()?;
         let lease = Arc::clone(&self.lease);
         py.allow_threads(|| {
-            rt.block_on(async move {
-                let guard = lease.lock().await;
-                let l = guard
-                    .as_ref()
-                    .ok_or_else(|| PyRuntimeError::new_err("lease already released"))?;
-                l.send_raw_line(&line).await.map_err(to_py_err)
-            })
+            rt.block_on(async move { lease.send_raw_line(&line).await.map_err(to_py_err) })
         })
     }
 
@@ -304,11 +290,7 @@ impl NativeProcessLease {
         let lease = Arc::clone(&self.lease);
         py.allow_threads(|| {
             rt.block_on(async move {
-                let guard = lease.lock().await;
-                let l = guard
-                    .as_ref()
-                    .ok_or_else(|| PyRuntimeError::new_err("lease already released"))?;
-                match l.recv_message().await {
+                match lease.recv_message().await {
                     Ok(val) => serde_json::to_string(&val)
                         .map(Some)
                         .map_err(|e| PyRuntimeError::new_err(e.to_string())),
@@ -324,18 +306,17 @@ impl NativeProcessLease {
         let lease = Arc::clone(&self.lease);
         py.allow_threads(|| {
             rt.block_on(async move {
-                let mut guard = lease.lock().await;
-                let _ = guard.take();
+                lease.release().await;
             })
         });
         Ok(())
     }
 }
 
+type ParsedMcpServer = (String, Vec<String>, HashMap<String, String>, Option<String>);
+
 #[pyfunction]
-fn parse_mcp_servers_config(
-    raw_json: &str,
-) -> PyResult<HashMap<String, (String, Vec<String>, HashMap<String, String>, Option<String>)>> {
+fn parse_mcp_servers_config(raw_json: &str) -> PyResult<HashMap<String, ParsedMcpServer>> {
     let parsed = parse_mcp_servers_json(raw_json).map_err(to_py_err)?;
     Ok(parsed
         .into_iter()
