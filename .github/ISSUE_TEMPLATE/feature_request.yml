@@ -1,0 +1,29 @@
+name: Feature request
+description: Propose a new capability or binding API addition
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: checkboxes
+    id: targets
+    attributes:
+      label: Target components
+      options:
+        - label: Rust core (`mcp-reaper-core`)
+        - label: Node.js (`@mcp-reaper/core`)
+        - label: Python (`mcp-reaper`)
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement
+      description: What workflow or failure mode are you trying to address?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe the API shape, configuration fields, or OS behavior you have in mind.
+    validations:
+      required: true

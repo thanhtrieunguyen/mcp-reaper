@@ -1,0 +1,57 @@
+name: Bug report
+description: Report a bug, leak, crash, or platform issue in mcp-reaper
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: binding
+    attributes:
+      label: Component / binding
+      options:
+        - Rust (mcp-reaper-core)
+        - Node.js (@mcp-reaper/core)
+        - Python (mcp-reaper)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - Linux
+        - macOS
+        - Windows
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      placeholder: "e.g. 0.1.0"
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the observed behavior and what you expected instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction steps
+      description: Include a minimal snippet, MCP server command, or `mcp.json` entry.
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Error output or stderr tail
+      description: Paste any error message, `stderrTail()` / `stderr_tail()` output, or orphan PID details.
+      render: text
