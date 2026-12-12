@@ -63,17 +63,26 @@ fn main() {
     // SAFETY: `death_fd` is closed once after exiting the read loop.
     let _ = unsafe { libc::close(death_fd) };
 
-    // Escalate: SIGTERM to the entire process group, wait up to `grace_ms`, then SIGKILL.
+    // Capture descendants before terminating the group: detached children can be
+    // reparented as soon as their parent exits.
+    let descendants = collect_descendants(pgid);
+    // Escalate: SIGTERM to the entire process group and detached descendants.
     // SAFETY: `pgid > 0` was validated above; `-pgid` targets that process group only.
     let _ = unsafe { libc::kill(-pgid, libc::SIGTERM) };
+    signal_descendants(&descendants, libc::SIGTERM);
 
     if grace_ms > 0 {
         let deadline = Instant::now() + Duration::from_millis(grace_ms);
         while Instant::now() < deadline {
             // SAFETY: signal 0 checks process group existence without sending a signal.
             let probe = unsafe { libc::kill(-pgid, 0) };
-            if probe != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
-                std::process::exit(0);
+            if probe != 0
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+                && !descendants.iter().any(|&(pid, start)| {
+                    process_info(pid).is_some_and(|(_, actual)| actual == start)
+                })
+            {
+                break;
             }
             thread::sleep(Duration::from_millis(20));
         }
@@ -81,7 +90,111 @@ fn main() {
 
     // SAFETY: `pgid > 0` was validated above; `-pgid` sends non-catchable SIGKILL to the group.
     let _ = unsafe { libc::kill(-pgid, libc::SIGKILL) };
+    signal_descendants(&descendants, libc::SIGKILL);
     std::process::exit(0);
+}
+
+#[cfg(unix)]
+fn signal_descendants(descendants: &[(libc::pid_t, (u64, u64))], signal: libc::c_int) {
+    for &(pid, start) in descendants {
+        if process_info(pid).is_some_and(|(_, actual)| actual == start) {
+            // SAFETY: PID and start time still identify a captured descendant.
+            let _ = unsafe { libc::kill(pid, signal) };
+        }
+    }
+}
+
+#[cfg(unix)]
+fn collect_descendants(root: libc::pid_t) -> Vec<(libc::pid_t, (u64, u64))> {
+    use std::collections::{HashMap, HashSet};
+    let mut children = HashMap::<libc::pid_t, Vec<(libc::pid_t, (u64, u64))>>::new();
+    for pid in all_pids() {
+        if let Some((parent, start)) = process_info(pid) {
+            children.entry(parent).or_default().push((pid, start));
+        }
+    }
+    let mut queue = vec![root];
+    let mut seen = HashSet::from([root]);
+    let mut result = Vec::new();
+    while let Some(parent) = queue.pop() {
+        if let Some(entries) = children.get(&parent) {
+            for &(pid, start) in entries {
+                if pid > 1 && seen.insert(pid) {
+                    result.push((pid, start));
+                    queue.push(pid);
+                }
+            }
+        }
+    }
+    result
+}
+
+#[cfg(target_os = "linux")]
+fn all_pids() -> Vec<libc::pid_t> {
+    std::fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn process_info(pid: libc::pid_t) -> Option<(libc::pid_t, (u64, u64))> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let mut fields = stat[stat.rfind(')')? + 1..].split_whitespace();
+    fields.next()?;
+    let parent = fields.next()?.parse().ok()?;
+    let start = fields.nth(17)?.parse().ok()?;
+    Some((parent, (start, 0)))
+}
+
+#[cfg(target_os = "macos")]
+fn all_pids() -> Vec<libc::pid_t> {
+    // SAFETY: A null buffer requests the number of processes.
+    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    if count <= 0 {
+        return Vec::new();
+    }
+    let mut pids = vec![0; count as usize + 128];
+    loop {
+        // SAFETY: pids is writable and its byte length is passed to libproc.
+        let count = unsafe {
+            libc::proc_listallpids(
+                pids.as_mut_ptr().cast(),
+                (pids.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int,
+            )
+        };
+        if count <= 0 {
+            return Vec::new();
+        }
+        if (count as usize) < pids.len() {
+            pids.truncate(count as usize);
+            return pids;
+        }
+        pids.resize(pids.len().saturating_mul(2), 0);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn process_info(pid: libc::pid_t) -> Option<(libc::pid_t, (u64, u64))> {
+    // SAFETY: proc_bsdinfo is a plain C structure; proc_pidinfo fills it.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: info points to a writable buffer of the specified size.
+    let result = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&mut info as *mut libc::proc_bsdinfo).cast(),
+            size,
+        )
+    };
+    (result == size).then_some((
+        info.pbi_ppid as libc::pid_t,
+        (info.pbi_start_tvsec, info.pbi_start_tvusec),
+    ))
 }
 
 #[cfg(not(unix))]

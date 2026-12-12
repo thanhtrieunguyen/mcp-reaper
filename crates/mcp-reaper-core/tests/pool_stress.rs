@@ -301,3 +301,108 @@ async fn test_prewarm_from_mcp_config_bounded_concurrency() {
 
     let _ = pool.shutdown_all().await;
 }
+
+#[tokio::test]
+async fn pool_counts_idle_processes_against_global_capacity() {
+    #[cfg(windows)]
+    let python = "python";
+    #[cfg(not(windows))]
+    let python = "python3";
+    let pool = ProcessPool::new(PoolConfig {
+        max_instances_per_key: 1,
+        max_total_instances: 1,
+        shutdown_policy: ShutdownPolicy {
+            eof_grace: Duration::from_millis(30),
+            term_grace: Duration::from_millis(30),
+        },
+        ..PoolConfig::default()
+    })
+    .expect("pool");
+    let spec_a =
+        ServerSpec::new(python).with_args(["-u", "-c", "import time; time.sleep(60)", "a"]);
+    let spec_b =
+        ServerSpec::new(python).with_args(["-u", "-c", "import time; time.sleep(60)", "b"]);
+    let first = pool.acquire(&spec_a).await.expect("first");
+    let first_pid = first.pid();
+    drop(first);
+    let second = pool.acquire(&spec_b).await.expect("second");
+    assert!(!pid_exists(first_pid));
+    assert_eq!(
+        pool.metrics().active_leases + pool.metrics().idle_instances,
+        1
+    );
+    drop(second);
+    pool.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn pool_does_not_reuse_different_framing_configuration() {
+    use mcp_reaper_core::StdoutNoisePolicy;
+    #[cfg(windows)]
+    let python = "python";
+    #[cfg(not(windows))]
+    let python = "python3";
+    let pool = ProcessPool::new(PoolConfig {
+        max_instances_per_key: 1,
+        max_total_instances: 2,
+        ..PoolConfig::default()
+    })
+    .expect("pool");
+    let spec =
+        ServerSpec::new(python).with_args(["-u", "-c", "import sys; [None for _ in sys.stdin]"]);
+    let first = pool.acquire(&spec).await.expect("first");
+    let first_pid = first.pid();
+    drop(first);
+    let changed = spec
+        .with_max_frame_bytes(123)
+        .with_stderr_buffer_bytes(128)
+        .with_noise_policy(StdoutNoisePolicy::Strict);
+    let second = pool.acquire(&changed).await.expect("second");
+    assert_ne!(first_pid, second.pid());
+    drop(second);
+    pool.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn shared_lease_allows_send_while_receiving_and_release_cancels_read() {
+    use mcp_reaper_core::SharedProcessLease;
+    #[cfg(windows)]
+    let python = "python";
+    #[cfg(not(windows))]
+    let python = "python3";
+    let pool = ProcessPool::new(PoolConfig::default()).expect("pool");
+    let spec = ServerSpec::new(python).with_args(["-u", "-c", "import sys,json\nfor line in sys.stdin: print(json.dumps({'jsonrpc':'2.0','id':1,'result':True}),flush=True)"]);
+    let lease = Arc::new(SharedProcessLease::new(
+        pool.acquire(&spec).await.expect("lease"),
+    ));
+    let reader = {
+        let lease = Arc::clone(&lease);
+        tokio::spawn(async move { lease.recv_message().await })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        lease.send_raw_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"),
+    )
+    .await
+    .expect("send timeout")
+    .expect("send");
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), reader)
+            .await
+            .expect("read timeout")
+            .expect("task")
+            .expect("reply")["id"],
+        1
+    );
+    let reader = {
+        let lease = Arc::clone(&lease);
+        tokio::spawn(async move { lease.recv_message().await })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::time::timeout(Duration::from_secs(2), lease.release())
+        .await
+        .expect("release timeout");
+    assert!(reader.await.expect("task").is_err());
+    pool.shutdown_all().await;
+}

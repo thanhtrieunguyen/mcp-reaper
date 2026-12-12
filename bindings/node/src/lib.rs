@@ -11,8 +11,8 @@ use napi::bindgen_prelude::*;
 use napi_derive::napi;
 
 use mcp_reaper_core::{
-    BackoffPolicy, ManagedProcess, PoolConfig, ProcessLease, ProcessPool, ReaperError, ServerSpec,
-    ShutdownPolicy, StdoutNoisePolicy, load_mcp_servers_file,
+    BackoffPolicy, ManagedProcess, PoolConfig, ProcessPool, ReaperError, ServerSpec,
+    SharedProcessLease, ShutdownPolicy, StdoutNoisePolicy, load_mcp_servers_file,
 };
 
 /// JavaScript-facing shutdown escalation policy.
@@ -255,7 +255,7 @@ impl NativeProcessPool {
         let rust_spec = convert_spec(spec)?;
         let lease = self.inner.acquire(&rust_spec).await.map_err(to_napi_err)?;
         Ok(NativeProcessLease {
-            lease: Arc::new(tokio::sync::Mutex::new(Some(lease))),
+            lease: Arc::new(SharedProcessLease::new(lease)),
         })
     }
 
@@ -321,36 +321,24 @@ impl NativeProcessPool {
 /// Native RAII lease handle returned by `NativeProcessPool.acquire()`.
 #[napi]
 pub struct NativeProcessLease {
-    lease: Arc<tokio::sync::Mutex<Option<ProcessLease>>>,
+    lease: Arc<SharedProcessLease>,
 }
 
 #[napi]
 impl NativeProcessLease {
     #[napi]
     pub async fn pid(&self) -> Result<u32> {
-        let guard = self.lease.lock().await;
-        let lease = guard
-            .as_ref()
-            .ok_or_else(|| Error::new(Status::GenericFailure, "lease already released"))?;
-        Ok(lease.pid())
+        self.lease.pid().await.map_err(to_napi_err)
     }
 
     #[napi]
     pub async fn send_line(&self, line: String) -> Result<()> {
-        let guard = self.lease.lock().await;
-        let lease = guard
-            .as_ref()
-            .ok_or_else(|| Error::new(Status::GenericFailure, "lease already released"))?;
-        lease.send_raw_line(&line).await.map_err(to_napi_err)
+        self.lease.send_raw_line(&line).await.map_err(to_napi_err)
     }
 
     #[napi]
     pub async fn recv_line(&self) -> Result<Option<String>> {
-        let guard = self.lease.lock().await;
-        let lease = guard
-            .as_ref()
-            .ok_or_else(|| Error::new(Status::GenericFailure, "lease already released"))?;
-        match lease.recv_message().await {
+        match self.lease.recv_message().await {
             Ok(val) => serde_json::to_string(&val)
                 .map(Some)
                 .map_err(|e| Error::new(Status::GenericFailure, e.to_string())),
@@ -361,8 +349,7 @@ impl NativeProcessLease {
 
     #[napi]
     pub async fn release(&self) -> Result<()> {
-        let mut guard = self.lease.lock().await;
-        let _ = guard.take();
+        self.lease.release().await;
         Ok(())
     }
 }

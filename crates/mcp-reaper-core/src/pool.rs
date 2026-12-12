@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::config::{PoolConfig, ServerSpec};
@@ -59,10 +59,13 @@ pub struct PoolMetricsSnapshot {
 struct IdleInstance {
     process: ManagedProcess,
     last_returned_at: Instant,
+    key_slot: OwnedSemaphorePermit,
+    global_slot: OwnedSemaphorePermit,
 }
 
 struct PoolEntry {
     semaphore: Arc<Semaphore>,
+    process_slots: Arc<Semaphore>,
     idle_queue: Mutex<VecDeque<IdleInstance>>,
     circuit_breaker: Mutex<CircuitBreaker>,
 }
@@ -71,6 +74,8 @@ struct PoolInner {
     config: PoolConfig,
     backend: Box<dyn OsProcessBackend>,
     global_semaphore: Arc<Semaphore>,
+    process_slots: Arc<Semaphore>,
+    changes: watch::Sender<u64>,
     entries: Mutex<HashMap<[u8; 32], Arc<PoolEntry>>>,
     closed: AtomicBool,
     evictor_started: AtomicBool,
@@ -111,6 +116,8 @@ impl ProcessPool {
 
         let inner = Arc::new(PoolInner {
             global_semaphore: Arc::new(Semaphore::new(config.max_total_instances)),
+            process_slots: Arc::new(Semaphore::new(config.max_total_instances)),
+            changes: watch::channel(0).0,
             config,
             backend,
             entries: Mutex::new(HashMap::new()),
@@ -179,6 +186,7 @@ impl ProcessPool {
         Ok(Arc::clone(map.entry(key).or_insert_with(|| {
             Arc::new(PoolEntry {
                 semaphore: Arc::new(Semaphore::new(self.inner.config.max_instances_per_key)),
+                process_slots: Arc::new(Semaphore::new(self.inner.config.max_instances_per_key)),
                 idle_queue: Mutex::new(VecDeque::new()),
                 circuit_breaker: Mutex::new(CircuitBreaker::new(self.inner.config.backoff_policy)),
             })
@@ -253,27 +261,73 @@ impl ProcessPool {
             return Err(ReaperError::PoolClosed);
         }
 
-        while let Some(idle) = pop_idle(&entry) {
-            self.inner.idle_instances.fetch_sub(1, Ordering::AcqRel);
-            if idle.process.is_alive()
-                && idle.last_returned_at.elapsed() <= self.inner.config.idle_ttl
-                && health_probe(&idle.process, self.inner.config.probe_timeout).await
-                && idle.process.mark_busy().is_ok()
-            {
-                self.inner.pool_hits.fetch_add(1, Ordering::Relaxed);
-                self.inner.active_leases.fetch_add(1, Ordering::AcqRel);
-                return Ok(ProcessLease {
-                    process: Some(idle.process),
-                    tainted: false,
-                    _key_permit: key_permit,
-                    _global_permit: global_permit,
-                    entry,
-                    pool: Arc::clone(&self.inner),
-                });
+        // Lifetime slots remain attached to idle processes, so the limits count
+        // actual processes rather than only the currently checked-out leases.
+        let mut changes = self.inner.changes.subscribe();
+        let key_slot = loop {
+            if self.inner.closed.load(Ordering::Acquire) {
+                return Err(ReaperError::PoolClosed);
             }
-            tokio::spawn(async move {
+            if let Some(idle) = pop_idle(&entry) {
+                self.inner.idle_instances.fetch_sub(1, Ordering::AcqRel);
+                if idle.process.is_alive()
+                    && idle.last_returned_at.elapsed() <= self.inner.config.idle_ttl
+                    && health_probe(&idle.process, self.inner.config.probe_timeout).await
+                    && idle.process.mark_busy().is_ok()
+                {
+                    self.inner.pool_hits.fetch_add(1, Ordering::Relaxed);
+                    self.inner.active_leases.fetch_add(1, Ordering::AcqRel);
+                    return Ok(ProcessLease {
+                        process: Some(idle.process),
+                        tainted: false,
+                        _key_permit: key_permit,
+                        _global_permit: global_permit,
+                        key_slot: Some(idle.key_slot),
+                        global_slot: Some(idle.global_slot),
+                        entry,
+                        pool: Arc::clone(&self.inner),
+                    });
+                }
                 let _ = idle.process.shutdown().await;
-            });
+                drop(idle.key_slot);
+                drop(idle.global_slot);
+                continue;
+            }
+            if let Ok(slot) = Arc::clone(&entry.process_slots).try_acquire_owned() {
+                break slot;
+            }
+            tokio::select! {
+                result = Arc::clone(&entry.process_slots).acquire_owned() => {
+                    break result.map_err(|_| ReaperError::PoolClosed)?;
+                }
+                _ = changes.changed() => {}
+                _ = tokio::time::sleep_until(acquire_deadline) => return Err(ReaperError::AcquireTimeout(self.inner.config.acquire_timeout)),
+            }
+        };
+        let global_slot = loop {
+            if self.inner.closed.load(Ordering::Acquire) {
+                return Err(ReaperError::PoolClosed);
+            }
+            if let Ok(slot) = Arc::clone(&self.inner.process_slots).try_acquire_owned() {
+                break slot;
+            }
+            if let Some(idle) = pop_any_idle(&self.inner) {
+                self.inner.idle_instances.fetch_sub(1, Ordering::AcqRel);
+                let _ = idle.process.shutdown().await;
+                drop(idle.key_slot);
+                drop(idle.global_slot);
+                continue;
+            }
+            tokio::select! {
+                result = Arc::clone(&self.inner.process_slots).acquire_owned() => {
+                    break result.map_err(|_| ReaperError::PoolClosed)?;
+                }
+                _ = changes.changed() => {}
+                _ = tokio::time::sleep_until(acquire_deadline) => return Err(ReaperError::AcquireTimeout(self.inner.config.acquire_timeout)),
+            }
+        };
+        if self.inner.closed.load(Ordering::Acquire) {
+            return Err(ReaperError::PoolClosed);
         }
 
         match ManagedProcess::spawn_with_backend(
@@ -294,6 +348,8 @@ impl ProcessPool {
                     tainted: false,
                     _key_permit: key_permit,
                     _global_permit: global_permit,
+                    key_slot: Some(key_slot),
+                    global_slot: Some(global_slot),
                     entry,
                     pool: Arc::clone(&self.inner),
                 })
@@ -329,14 +385,14 @@ impl ProcessPool {
             if let Ok(mut queue) = entry.idle_queue.lock() {
                 while let Some(idle) = queue.pop_front() {
                     self.inner.idle_instances.fetch_sub(1, Ordering::AcqRel);
-                    to_shutdown.push(idle.process);
+                    to_shutdown.push(idle);
                 }
             }
         }
 
         let mut summary = ShutdownSummary::default();
-        for proc in to_shutdown {
-            let report = proc.shutdown().await;
+        for idle in to_shutdown {
+            let report = idle.process.shutdown().await;
             summary.processes_terminated += 1;
             match report {
                 ExitReport::GracefulEof(_)
@@ -448,6 +504,8 @@ pub struct ProcessLease {
     tainted: bool,
     _key_permit: OwnedSemaphorePermit,
     _global_permit: OwnedSemaphorePermit,
+    key_slot: Option<OwnedSemaphorePermit>,
+    global_slot: Option<OwnedSemaphorePermit>,
     entry: Arc<PoolEntry>,
     pool: Arc<PoolInner>,
 }
@@ -494,6 +552,8 @@ impl Drop for ProcessLease {
         };
         self.pool.active_leases.fetch_sub(1, Ordering::AcqRel);
 
+        let key_slot = self.key_slot.take();
+        let global_slot = self.global_slot.take();
         let alive = proc.is_alive();
         let closed = self.pool.closed.load(Ordering::Acquire);
 
@@ -505,9 +565,11 @@ impl Drop for ProcessLease {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn(async move {
                     let _ = proc.shutdown().await;
+                    drop((key_slot, global_slot));
                 });
             } else {
                 drop(proc);
+                drop((key_slot, global_slot));
             }
             return;
         }
@@ -516,9 +578,11 @@ impl Drop for ProcessLease {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn(async move {
                     let _ = proc.shutdown().await;
+                    drop((key_slot, global_slot));
                 });
             } else {
                 drop(proc);
+                drop((key_slot, global_slot));
             }
             return;
         }
@@ -528,15 +592,103 @@ impl Drop for ProcessLease {
             cb.record_success();
         }
         if let Ok(mut queue) = self.entry.idle_queue.lock() {
-            queue.push_back(IdleInstance {
-                process: proc,
-                last_returned_at: Instant::now(),
-            });
-            self.pool.idle_instances.fetch_add(1, Ordering::AcqRel);
-        } else {
-            drop(proc);
+            if !self.pool.closed.load(Ordering::Acquire) {
+                if let (Some(key_slot), Some(global_slot)) = (key_slot, global_slot) {
+                    queue.push_back(IdleInstance {
+                        process: proc,
+                        last_returned_at: Instant::now(),
+                        key_slot,
+                        global_slot,
+                    });
+                    self.pool.idle_instances.fetch_add(1, Ordering::AcqRel);
+                    self.pool.changes.send_modify(|v| *v = v.wrapping_add(1));
+                    return;
+                }
+            }
+        }
+        drop(proc);
+    }
+}
+
+/// A lease shared by language bindings, allowing simultaneous reads and writes.
+/// Releasing cancels outstanding I/O before returning or discarding the process.
+pub struct SharedProcessLease {
+    lease: RwLock<Option<ProcessLease>>,
+    released: watch::Sender<bool>,
+    cancelled_io: AtomicBool,
+}
+
+impl SharedProcessLease {
+    #[must_use]
+    pub fn new(lease: ProcessLease) -> Self {
+        let (released, _) = watch::channel(false);
+        Self {
+            lease: RwLock::new(Some(lease)),
+            released,
+            cancelled_io: AtomicBool::new(false),
         }
     }
+
+    pub async fn pid(&self) -> Result<u32> {
+        let guard = self.lease.read().await;
+        guard
+            .as_ref()
+            .map(|lease| lease.pid())
+            .ok_or(ReaperError::InternalChannelClosed("lease already released"))
+    }
+
+    pub async fn send_raw_line(&self, line: &str) -> Result<()> {
+        let guard = self.lease.read().await;
+        let lease = guard
+            .as_ref()
+            .ok_or(ReaperError::InternalChannelClosed("lease already released"))?;
+        let mut released = self.released.subscribe();
+        tokio::select! {
+            biased;
+            _ = released.wait_for(|closed| *closed) => {
+                self.cancelled_io.store(true, Ordering::Release);
+                Err(ReaperError::InternalChannelClosed("lease already released"))
+            }
+            result = lease.send_raw_line(line) => result,
+        }
+    }
+
+    pub async fn recv_message(&self) -> Result<serde_json::Value> {
+        let guard = self.lease.read().await;
+        let lease = guard
+            .as_ref()
+            .ok_or(ReaperError::InternalChannelClosed("lease already released"))?;
+        let mut released = self.released.subscribe();
+        tokio::select! {
+            biased;
+            _ = released.wait_for(|closed| *closed) => {
+                self.cancelled_io.store(true, Ordering::Release);
+                Err(ReaperError::InternalChannelClosed("lease already released"))
+            }
+            result = lease.recv_message() => result,
+        }
+    }
+
+    pub async fn release(&self) {
+        self.released.send_replace(true);
+        let mut guard = self.lease.write().await;
+        if let Some(mut lease) = guard.take() {
+            if self.cancelled_io.load(Ordering::Acquire) {
+                lease.taint();
+            }
+            drop(lease);
+        }
+    }
+}
+
+fn pop_any_idle(inner: &PoolInner) -> Option<IdleInstance> {
+    let entries = inner.entries.lock().ok()?;
+    for entry in entries.values() {
+        if let Some(idle) = pop_idle(entry) {
+            return Some(idle);
+        }
+    }
+    None
 }
 
 fn pop_idle(entry: &PoolEntry) -> Option<IdleInstance> {
@@ -567,7 +719,7 @@ async fn evict_expired_idle(inner: &PoolInner) {
                 {
                     inner.idle_instances.fetch_sub(1, Ordering::AcqRel);
                     inner.idle_evictions.fetch_add(1, Ordering::Relaxed);
-                    expired.push(idle.process);
+                    expired.push(idle);
                 } else {
                     retained.push_back(idle);
                 }
@@ -576,7 +728,7 @@ async fn evict_expired_idle(inner: &PoolInner) {
         }
     }
 
-    for proc in expired {
-        let _ = proc.shutdown().await;
+    for idle in expired {
+        let _ = idle.process.shutdown().await;
     }
 }

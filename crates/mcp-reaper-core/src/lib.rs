@@ -26,5 +26,8 @@ pub use os::{
     ChildStdio, ExitReport, ExitStatusInfo, OsProcessBackend, OsProcessHandle, SpawnedProcess,
     default_backend, pid_exists, teardown_tree,
 };
-pub use pool::{PoolMetricsSnapshot, PrewarmReport, ProcessLease, ProcessPool, ShutdownSummary};
+pub use pool::{
+    PoolMetricsSnapshot, PrewarmReport, ProcessLease, ProcessPool, SharedProcessLease,
+    ShutdownSummary,
+};
 pub use supervisor::{CircuitBreaker, ManagedProcess};

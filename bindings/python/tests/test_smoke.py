@@ -66,6 +66,25 @@ async def main() -> None:
         assert raw is not None
         assert json.loads(raw)["id"] == 11
 
+    async with pool.lease(spec) as lease:
+        pending = asyncio.create_task(asyncio.to_thread(lease.recv_line))
+        await asyncio.sleep(0.05)
+        await asyncio.wait_for(
+            asyncio.to_thread(lease.send_line, json.dumps({"jsonrpc": "2.0", "id": 12, "method": "ping"})),
+            timeout=3,
+        )
+        raw = await asyncio.wait_for(pending, timeout=3)
+        assert raw is not None and json.loads(raw)["id"] == 12
+        pending = asyncio.create_task(asyncio.to_thread(lease.recv_line))
+        await asyncio.sleep(0.05)
+        await asyncio.wait_for(asyncio.to_thread(lease.release), timeout=3)
+        try:
+            await asyncio.wait_for(pending, timeout=3)
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("releasing a pending read should cancel it")
+
     with tempfile.NamedTemporaryFile(
         mode="w", suffix=".json", encoding="utf-8", delete=False
     ) as tmp:
