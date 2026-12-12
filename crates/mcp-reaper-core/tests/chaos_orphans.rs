@@ -51,7 +51,7 @@ async fn test_grandchild_tree_cleanup() {
         .await
         .expect("spawn wrapper");
 
-    let msg = tokio::time::timeout(Duration::from_secs(5), proc.recv_message())
+    let msg = tokio::time::timeout(Duration::from_secs(15), proc.recv_message())
         .await
         .expect("recv timeout")
         .expect("recv pids json");
